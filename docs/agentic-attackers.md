@@ -10,6 +10,8 @@ Autonomous attack tooling is no longer a forecast. Sources, read on 20 Nov 2026:
 
 Two honest limits on the headlines. Microsoft says **most of the targeting failed**. And the best-known breach was **abuse of a trusted cloud application's credentials** in Microsoft 365, which no network firewall can see.
 
+A fortnight of later incidents, sorted by how the attackers actually got in, is in [incidents-2026-11.md](incidents-2026-11.md).
+
 ## What that means for defence
 
 | The attacker now... | So the defence must... | afw |

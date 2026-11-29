@@ -208,3 +208,7 @@ Dates from the Microsoft post and BleepingComputer's report of the FBI advisory 
 | 20 Nov | Mainstream press |
 
 **Reading [judgement]:** incident responders (Huntress) and vendor threat teams (Microsoft, CrowdStrike) led the government advisory by three to four weeks and the mainstream press by five. The tool was public for about three months before any of them. The earliest signal would have been the repository itself and the forums discussing it, which this registry does not yet watch. **Proposed addition:** a watch on new offensive-AI frameworks on code hosts (stars and forks growing fast on pentest-agent repositories), rated once it has a record.
+
+## Addendum, 29 Nov 2026: who was early on the November breaches
+
+See the "Who was early" table in [incidents-2026-11.md](incidents-2026-11.md). Additions to watch: Scott Helme at Report URI (third-party script compromises, same-day and with evidence), Wiz and Sentra research (cloud trust abuse, ten days ahead of victim notices), Dream Security (edge-device exploit chains), and the What Got Pwned daily ledger. [judgement] Vendor statements were consistently the last and least specific source; rate them C for speed.
