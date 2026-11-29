@@ -120,8 +120,8 @@ function ttlWords(ttl) { const m = /^([0-9.]+)(ms|s|m|h|d)$/.exec(ttl || ''); re
 const tidy = t => (t || '').replace(/^\[[^\]]*\]\s*/, '');
 
 // ---- state -----------------------------------------------------------------
-const VIEWS = [['now', 'Now'], ['activity', 'Activity'], ['coverage', 'Coverage'], ['system', 'System']];
-const S = { st: null, okAt: 0, failing: false, stopped: false, view: '', act: { items: [], more: false, show: '', q: '', pages: 1 }, cov: null, sys: null, armed: null, flash: null, painted: {}, cell: null };
+const VIEWS = [['now', 'Now'], ['activity', 'Activity'], ['network', 'Network'], ['coverage', 'Coverage'], ['system', 'System']];
+const S = { st: null, okAt: 0, failing: false, stopped: false, view: '', act: { items: [], more: false, show: '', q: '', pages: 1 }, cov: null, sys: null, net: null, armed: null, flash: null, painted: {}, cell: null };
 let token = sessionStorage.getItem('afw-t');
 let opener = null;
 
@@ -209,6 +209,15 @@ function needRow(a, i, ro) {
     title = 'AI adviser suspended'; gist = 'It gave answers an honest one would not.';
     if (!ro) acts.push(twoStep('adv', 'Resume', 'Yes, resume', () => act({ action: 'adviser-resume' }, 'The adviser was resumed.')));
     extra.push(more(key, 'What happened', h('p', {}, a.detail)));
+  } else if (a.do === 'device') {
+    gist = a.detail;
+    acts.push(h('button', { 'data-k': 'dev:' + a.subject, onclick: e => openSource(a.subject, e.currentTarget) }, 'Decide'));
+  } else if (a.do === 'open-network') {
+    gist = a.detail; acts.push(h('a', { href: '#/network' }, 'Open Network'));
+  } else if (a.do === 'lock-confirm') {
+    gist = a.detail;
+    if (!ro) acts.push(a.ready ? h('button', { class: 'go', 'data-k': 'keep:' + a.subject, onclick: () => act({ action: 'lock-confirm', subject: a.subject }, 'The lock stays.') }, 'Keep the lock') : null,
+      twoStep('unlock:' + a.subject, 'Remove it', 'Yes, remove', () => act({ action: 'unlock', subject: a.subject }, 'The lock is removed.'), a.ready ? 'text' : ''));
   } else if (a.do === 'open-system') {
     acts.push(h('a', { href: '#/system' }, 'Open System')); extra.push(more(key, 'Details', h('p', {}, a.detail)));
   } else {
@@ -321,6 +330,101 @@ function viewActivity() {
   });
 }
 
+// ---- Network ---------------------------------------------------------------
+// The owner's own side: the doors the outside has reached, and the machines
+// inside. Everything here that cuts something off is the owner's decision.
+const WHY = [[/decoy/, 'touched a decoy'], [/bruteforce/, 'guessed passwords'], [/chain/, 'went through break-in steps'], [/^c2\./, 'contacted a known-bad address'],
+  [/^hold\./, 'hold released by afw'], [/scan/, 'scanned the network']];
+const whyWord = cls => (WHY.find(w => w[0].test(cls || '')) || [0, 'behaved oddly'])[1];
+const devName = d => d.name || d.addrs[d.addrs.length - 1] || d.mac || d.id;
+const devTone = d => d.state === 'untrusted' ? 'bad' : d.state === 'watch' ? 'warn' : 'off';
+const HOLD = { quarantine: 'Quarantined', contain: 'Contained' };
+function devWords(d) {
+  const last = (d.reasons || [])[(d.reasons || []).length - 1];
+  const why = d.state === 'trusted' ? '' : (d.state === 'untrusted' ? 'Not trusted' : 'Acting oddly') + (last ? ': ' + whyWord(last.class) : '');
+  return [d.hold ? h('b', {}, HOLD[d.hold] + (why ? '. ' : '')) : null, why || (d.hold ? '' : 'Trusted')];
+}
+const portName = p => (PORTS[p] ? PORTS[p] + ' ' : '') + 'port ' + p;
+function viewNetwork() {
+  const n = S.net, st = S.st;
+  if (!n || !st) return h('p', { class: 'loading' }, 'Loading your network.');
+  const ro = st.read_only, out = [];
+  if (S.flash) out.push(h('p', { class: 'say', role: 'status' }, S.flash));
+  const loose = n.devices.filter(d => d.state === 'untrusted' && !d.hold).length, held = n.devices.filter(d => d.hold).length;
+  const open = n.doors.filter(d => d.admin && !d.lock && !d.intended && d.proto === 'tcp').length;
+  const tone = loose ? 'bad' : open ? 'warn' : 'ok';
+  out.push(h('h1', { class: 'state is-' + tone }, mark(tone, 'big'), h('span', { class: 'word' },
+    loose ? plural(loose, 'device is', 'devices are') + ' not trusted.' : open ? plural(open, 'admin port is', 'admin ports are') + ' open to the internet.' : 'Your side is in order.')));
+  if (!n.enforcing) out.push(h('p', { class: 'lede' }, 'Blocking is off, so holds and locks are recorded but not applied.'));
+
+  out.push(head('Reached from the internet', n.doors.length ? 'ports an outside address has connected to' : ''));
+  if (!n.doors.length) out.push(none('No outside address has completed a connection to this ', st.role === 'gateway' ? 'network' : 'machine', ' in the last two weeks.'));
+  else out.push(h('div', { class: 'rows doors' }, n.doors.map(d => {
+    const key = 'lock:' + d.port, trial = d.lock && new Date(d.lock.trial).getFullYear() > 2000;
+    const t = d.lock ? 'ok' : d.admin && !d.intended ? 'drop' : d.admin ? 'throttle' : 'observe';
+    const who = d.lock ? (trial ? 'Locked on trial until ' + clock(new Date(d.lock.trial)) : 'Locked to your network' + ((d.lock.allow || []).length + n.listed.length ? ' and ' + plural((d.lock.allow || []).length + n.listed.length, 'listed address', 'listed addresses') : ''))
+      : (d.sources ? (d.many ? 'Over ' : '') + plural(d.sources, 'outside source', 'outside sources') + ', last ' + when(d.last) : 'Not reached yet') + (d.intended ? '. Meant to be open' : '');
+    let acts = null, hint = null;
+    if (!ro && n.enforcing) {
+      if (d.lock) acts = [trial && d.lock.proof ? h('button', { class: 'go', 'data-k': 'keep:' + d.port, onclick: () => act({ action: 'lock-confirm', subject: String(d.port) }, 'The lock on ' + portName(d.port) + ' stays.') }, 'Keep') : null,
+        twoStep('unlock:' + d.port, 'Unlock', 'Yes, unlock', () => act({ action: 'unlock', subject: String(d.port) }, portName(d.port) + ' is unlocked.'), 'text')];
+      else acts = [twoStep(key, 'Lock', 'Lock on trial', () => act({ action: 'lock', subject: String(d.port) }, portName(d.port) + ' is locked on trial. Check you can still connect, then keep it.'), d.admin && !d.intended ? '' : 'text'),
+        d.admin && !d.intended && S.armed !== key ? h('button', { class: 'text', 'data-k': 'meant:' + d.port, onclick: () => act({ action: 'door-intended', subject: String(d.port) }) }, 'Meant to be open') : null];
+      if (S.armed === key) hint = 'It will answer only your own network, the never-blocked list' + (n.listed.length ? ' and ' + plural(n.listed.length, 'listed address', 'listed addresses') : '') + '. It removes itself in a few minutes unless you keep it.'
+        + ((d.regulars || []).length ? ' Regular outside users who would be turned away: ' + d.regulars.join(', ') + '.' : '');
+    }
+    if (trial) hint = d.lock.proof ? d.lock.proof.addr + ' got through at ' + clock(new Date(d.lock.proof.last)) + '. If that was you, keep the lock.' : 'Nobody has connected since it was locked. Open a new connection to check you can still get in.';
+    return h('div', { class: 'row is-' + t }, mark(t), h('b', {}, portName(d.port) + (d.proto === 'udp' ? ' (UDP)' : '')),
+      h('span', { class: 'mute' }, who, hint ? h('small', {}, hint) : null), h('span', { class: 'end acts' }, acts));
+  })));
+
+  out.push(head('Devices inside', n.devices.length ? n.devices.length + (held ? ', ' + held + ' on hold' : '') : ''));
+  if (!n.hardware) out.push(h('p', { class: 'lede' }, 'afw cannot read hardware addresses here, so it can flag a device but not hold it.'));
+  const first = n.devices.filter(d => d.state !== 'trusted' || d.hold), rest = n.devices.filter(d => d.state === 'trusted' && !d.hold);
+  const shown = first.concat(S.allDevices ? rest : rest.slice(0, Math.max(0, 8 - first.length)));
+  if (!n.devices.length) out.push(none('afw has not seen any other device on your network yet.'));
+  else out.push(h('div', { class: 'rows devices' }, shown.map(d => {
+    const a = d.addrs[d.addrs.length - 1] || '';
+    return h('button', { class: 'row is-' + devTone(d), 'data-k': 'dev:' + d.id, disabled: !a, onclick: e => openSource(a, e.currentTarget) }, mark(devTone(d)),
+      h('span', { class: 'who' }, h('b', {}, d.name || a), d.critical ? ' (critical)' : null, d.name ? h('small', { class: 'addr' }, a) : null),
+      h('span', { class: 'kind' }, h('span', {}, devWords(d))), h('span', { class: 'end num mute' }, when(d.last)));
+  })));
+  if (shown.length < n.devices.length) out.push(h('p', { class: 'lede' }, h('button', { class: 'text', onclick: () => { S.allDevices = true; repaint(); } }, 'Show all ' + n.devices.length)));
+  return out;
+}
+// The device part of the source panel: what afw holds against it and what
+// the owner can do about it.
+function deviceBlock(d, a, ro, enforcing) {
+  const out = [head('This device', d.critical ? 'marked critical' : ''), h('p', { class: 'pstate is-' + devTone(d) }, mark(devTone(d)),
+    h('b', { class: 'tone' }, d.state === 'untrusted' ? 'Not trusted' : d.state === 'watch' ? 'Acting oddly' : 'Trusted'),
+    h('span', {}, [d.name, d.mac ? 'hardware ' + d.mac : 'hardware address unknown', d.state !== 'trusted' ? 'since ' + when(d.since) : null].filter(Boolean).join(', ')))];
+  if ((d.reasons || []).length) out.push(h('div', { class: 'rows history' }, d.reasons.map(r => h('div', { class: 'row is-' + (r.proven ? 'drop' : 'throttle') },
+    h('span', { class: 'num mute' }, when(r.ts)), mark(r.proven ? 'drop' : 'throttle'), h('span', {}, cap(r.detail), r.proven ? null : h('small', {}, 'could be faked'))))));
+  if (d.hold) out.push(h('p', { class: 'say' }, d.hold === 'quarantine' ? 'Quarantined: it cannot start any connection. You can still connect to it to clean it.'
+    : 'Contained: it can only reach ' + (d.allowed || []).join(', ') + '.', enforcing ? '' : ' Not applied while blocking is off.'));
+  if (ro) return out;
+  const run = (value, done) => async () => { await act({ action: 'device', subject: d.id, value }, done); showSource(a); };
+  const two = (key, label, yes, value, done, cls) => S.armed !== key ? h('button', { 'data-k': key, class: cls || '', onclick: () => { S.armed = key; showSource(a); } }, label)
+    : [h('button', { class: 'go', 'data-k': key, onclick: run(value, done) }, yes), h('button', { class: 'text', 'data-k': key + ':no', onclick: () => { S.armed = null; showSource(a); } }, 'Cancel')];
+  const name = devName(d), acts = [];
+  if (d.hold) acts.push(two('rel:' + d.id, 'Release', 'Yes, release', 'release', name + ' is released. It is still marked not trusted.'));
+  else if (d.no_hold) out.push(h('p', { class: 'lede' }, cap(d.no_hold) + '.'));
+  else {
+    if (!d.no_contain) acts.push(two('con:' + d.id, 'Contain', 'Contain it', 'contain', name + ' is contained.'));
+    if (d.critical && S.armed === 'qua:' + d.id) acts.push(h('input', { type: 'text', id: 'sure', 'aria-label': 'Type cut off to confirm', autocomplete: 'off', 'data-k': 'sure', placeholder: 'cut off' }),
+      h('button', { class: 'stop', 'data-k': 'qua:' + d.id, onclick: () => { if ($('sure').value.trim().toLowerCase() === 'cut off') run('quarantine!', name + ' is quarantined.')(); else $('sure').focus(); } }, 'Quarantine'),
+      h('button', { class: 'text', onclick: () => { S.armed = null; showSource(a); } }, 'Cancel'));
+    else acts.push(two('qua:' + d.id, 'Quarantine', 'Yes, cut it off', 'quarantine', name + ' is quarantined.', 'stop'));
+  }
+  if (d.state !== 'trusted' || d.hold) acts.push(two('ok:' + d.id, 'It is clean', 'Yes, trust it again', 'trust', name + ' is trusted again.', 'text'));
+  if (acts.length) out.push(h('p', { class: 'acts facts' }, acts));
+  const tip = S.armed === 'con:' + d.id ? 'It keeps working with the ' + plural((d.usual || []).length, 'place', 'places') + ' it used before: ' + (d.usual || []).join(', ') + '. Everything else it tries to start is cut.'
+    : S.armed === 'qua:' + d.id ? (d.critical ? 'This device is marked critical. Whatever depends on it will stop. Type cut off to go ahead.' : 'It will not be able to start any connection. You can still connect to it.')
+      : !d.hold && !d.no_hold && d.no_contain ? 'Containing is not on offer: ' + d.no_contain + '.' : '';
+  if (tip) out.push(h('p', { class: 'lede' }, tip));
+  return out;
+}
+
 // ---- Coverage --------------------------------------------------------------
 function viewCoverage() {
   const c = S.cov;
@@ -429,9 +533,11 @@ async function showSource(a) {
     const close = h('button', { id: 'close', 'data-k': 'close', 'aria-label': 'Close', onclick: closeSource }, '\u00d7');
     if (err) return [h('div', { class: 'phead' }, h('h1', { id: 'panel-title' }, a), close), none(err)];
     const r = v.restricted, l = v.latest, would = st.mode !== 'enforce', key = 'punblock:' + v.subject;
-    const tone = r ? r.action : 'off';
+    const held = !r && v.device && v.device.hold;
+    const tone = r ? r.action : held ? 'drop' : 'off';
     const body = [h('div', { class: 'phead' }, h('h1', { id: 'panel-title' }, v.subject), close),
-      h('p', { class: 'pstate is-' + tone }, mark(tone, r && would ? 'would' : ''), r ? [h('b', { class: 'tone' }, actWord(r.action, st.mode)), h('span', {}, span(new Date(r.until) - Date.now()) + ' left')] : h('span', {}, 'Not restricted'))];
+      h('p', { class: 'pstate is-' + tone }, mark(tone, (r || held) && would ? 'would' : ''), r ? [h('b', { class: 'tone' }, actWord(r.action, st.mode)), h('span', {}, span(new Date(r.until) - Date.now()) + ' left')]
+        : held ? [h('b', { class: 'tone' }, HOLD[held]), h('span', {}, 'by you, since ' + when(v.device.hold_since))] : h('span', {}, 'Not restricted'))];
     if (r) { const fill = h('i'); fill.style.width = leftPct(l && l.ts, r.until)[0] + '%'; body.push(h('div', { class: 'bar is-' + r.action }, fill)); }
     const facts = [v.protected && 'Never blocked', v.known_user && 'Regular user', v.inside && 'Inside your network'].filter(Boolean);
     if (facts.length) body.push(h('p', { class: 'facts' }, facts.map(t => h('span', { class: 'is-ok' }, mark('ok'), t))));
@@ -439,7 +545,8 @@ async function showSource(a) {
       ? h('button', { 'data-k': key, onclick: () => { S.armed = key; showSource(a); } }, 'Unblock')
       : [h('button', { class: 'go', 'data-k': key, onclick: async () => { await act({ action: 'unblock', subject: v.subject }, v.subject + ' unblocked for an hour.'); showSource(a); } }, 'Unblock for 1 hour'),
         h('button', { class: 'text', 'data-k': key + ':no', onclick: () => { S.armed = null; showSource(a); } }, 'Cancel')]));
-    if (!v.known && !r) body.push(none('afw has no record of this address.'));
+    if (v.device) body.push(deviceBlock(v.device, a, st.read_only, !would));
+    if (!v.known && !r && !v.device) body.push(none('afw has no record of this address.'));
 
     let story = [];
     const chain = l && (l.class || '').match(/chain\.(.+?)(\.distributed)?$/);
@@ -492,6 +599,7 @@ function render() {
   if (r.view === 'now') paint($('body'), JSON.stringify([S.st && Object.assign({}, S.st, { now: 0 }), S.armed, S.flash, half]), viewNow);
   else if (r.view === 'activity') viewActivity();
   else if (r.view === 'coverage') paint($('body'), JSON.stringify([S.cov, S.allAssets, S.cell]), viewCoverage);
+  else if (r.view === 'network') paint($('body'), JSON.stringify([S.net, S.st && S.st.mode, S.st && S.st.read_only, S.armed, S.flash, S.allDevices]), viewNetwork);
   else paint($('body'), JSON.stringify([S.sys, S.st && S.st.mode, S.st && S.st.posture, S.armed, S.flash]), viewSystem);
 }
 async function tick(acted) {
@@ -504,6 +612,7 @@ async function tick(acted) {
     if (view === 'activity' && S.act.pages === 1) { const r = await api('/api/activity?' + new URLSearchParams({ show: S.act.show, q: S.act.q })); S.act.items = r.items; S.act.more = r.more; }
     if (view === 'coverage') S.cov = await api('/api/coverage');
     if (view === 'system') S.sys = await api('/api/system');
+    if (view === 'network') S.net = await api('/api/network');
   } catch (e) { if (e.message === 'token') return; S.failing = true; }
   render();
   const open = route().params.get('s');

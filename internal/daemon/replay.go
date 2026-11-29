@@ -63,6 +63,7 @@ func Replay(cfg config.Config, r io.Reader, w io.Writer, log *slog.Logger, local
 	mem := enforce.NewMemory(d.Now)
 	d.Enforcer, d.Journal = mem, journal.NewWriter(w)
 	d.Feeds = nil
+	d.NoState = true
 	if err := d.Init(); err != nil {
 		return res, err
 	}

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Xipzer/agentic-firewall/internal/canary"
 	"github.com/Xipzer/agentic-firewall/internal/config"
+	"github.com/Xipzer/agentic-firewall/internal/device"
 	"github.com/Xipzer/agentic-firewall/internal/enforce"
 	"github.com/Xipzer/agentic-firewall/internal/fast"
 )
@@ -33,6 +34,8 @@ func RunDemo(ctx context.Context, listen string, log *slog.Logger, ready func(st
 	cfg.Protected = []string{"192.168.1.1", "1.1.1.1"}
 	cfg.StateDir, cfg.Log.Path, cfg.ControlSocket = dir, filepath.Join(dir, "afw.jsonl"), filepath.Join(dir, "afw.sock")
 	cfg.UI.Listen = listen
+	cfg.Devices = []config.DeviceLabel{{Name: "Front door camera", MAC: "02:00:00:00:00:77"}, {Name: "Heating controller", MAC: "02:00:00:00:00:50", Critical: true},
+		{Name: "File server", MAC: "02:00:00:00:00:10"}, {Name: "Office laptop", MAC: "02:00:00:00:00:23"}}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -48,6 +51,14 @@ func RunDemo(ctx context.Context, listen string, log *slog.Logger, ready func(st
 	if err := d.Init(); err != nil {
 		return err
 	}
+	d.Neigh = func() []device.Neighbour {
+		var ns []device.Neighbour
+		for _, n := range []int{1, 10, 23, 31, 50, 77} {
+			ns = append(ns, device.Neighbour{Addr: netip.AddrFrom4([4]byte{192, 168, 1, byte(n)}), MAC: fmt.Sprintf("02:00:00:00:00:%02d", n)})
+		}
+		return ns
+	}
+	d.Devices.Neighbours(d.Neigh(), clock)
 	day := time.Now().Unix()/86400 - 1
 	d.Engine.LoadTrust(map[string]fast.TrustRecord{"81.2.69.160/32": {Sessions: 12, Days: 5, LastDay: day, LastSeen: time.Now()},
 		"82.132.1.50/32": {Sessions: 7, Days: 3, LastDay: day, LastSeen: time.Now()}})
@@ -74,6 +85,10 @@ func RunDemo(ctx context.Context, listen string, log *slog.Logger, ready func(st
 	}
 	// Present: real time from here on.
 	d.Now, mem.Now = time.Now, time.Now
+	// The owner has already locked remote desktop to their own network.
+	if d.LockPort(ctx, 3389, nil, "") == nil {
+		_ = d.ConfirmLock(ctx, 3389, true)
+	}
 	go func() {
 		for ; i < len(script); i++ {
 			select {
@@ -160,7 +175,18 @@ func demoScript(from, to time.Time) []demoEv {
 		scan(at(21).Add(time.Duration(h)*400*time.Millisecond), fmt.Sprintf("185.224.128.%d", 10+h), 6, 90*time.Millisecond)
 	}
 	brute(at(27), "141.98.11.20", 3389, 35)
-	for i := 0; i < 40; i++ { // an inside device probing its neighbours
+	// Inside devices going about their business.
+	for _, s := range [][2]string{{"192.168.1.50", "192.168.1.10:445"}, {"192.168.1.50", "192.168.1.1:123"}, {"192.168.1.23", "192.168.1.10:445"},
+		{"192.168.1.23", "140.82.121.4:443"}, {"192.168.1.31", "17.253.144.10:443"}, {"192.168.1.77", "192.168.1.10:554"}, {"192.168.1.10", "192.168.1.1:53"}} {
+		for n := 0; n < 3; n++ {
+			t := at(1 + float64(n)*14 + rng.Float64())
+			dst := netip.MustParseAddrPort(s[1])
+			flow(t, fast.KindNew, s[0], 45000+n, dst.Addr().String(), int(dst.Port()))
+			flow(t.Add(30*time.Millisecond), fast.KindEstablished, s[0], 45000+n, dst.Addr().String(), int(dst.Port()))
+		}
+	}
+	decoy(at(34), "192.168.1.77", 2323) // then one of them touches a decoy
+	for i := 0; i < 40; i++ {           // an inside device probing its neighbours
 		t := at(33).Add(time.Duration(i) * 150 * time.Millisecond)
 		out = append(out, demoEv{t: t, ev: fast.Event{Time: t, Kind: fast.KindNew, Proto: fast.ProtoTCP,
 			Src: netip.MustParseAddrPort("192.168.1.77:44000"), Dst: netip.AddrPortFrom(netip.AddrFrom4([4]byte{192, 168, 1, byte(100 + i)}), 445)}})

@@ -23,7 +23,7 @@ Something can be seen and named without being stoppable here (a 10 Gbit/s flood 
 | Peers | what other nodes saw | v0.1: crosstalk |
 | Payload headers | TLS ClientHello (SNI, JA4), DNS names, HTTP request lines | v0.2 |
 | Host | which process opened a socket, file and login events | v0.2 host agent |
-| Link | MAC, ARP, DHCP, switch port | v0.2 (needed before quarantine) |
+| Link | MAC, ARP, DHCP, switch port | hardware addresses are read from the neighbour table (enough to hold a device); ARP and DHCP attacks are not detected yet |
 | Volume | bytes per destination over time | v0.2 (needs conntrack accounting) |
 
 ## The taxonomy, with v0.1 coverage
@@ -51,7 +51,7 @@ Class names are dotted: the family first, then detail, then modifiers such as `.
 | **Command and control** | `infra.known-bad` (listed C2 or hijacked ranges) | yes | yes | drop, both directions |
 | | beaconing to unlisted C2 | flow only | no | **gap**: v0.2 periodicity detection |
 | | DNS tunnelling | no | no | **gap**: v0.2 DNS view |
-| **Lateral movement** | `lateral.scan.*` (inside device scanning) | yes | yes | observe and escalate (quarantine needs link-layer proof, v0.2) |
+| **Lateral movement** | `lateral.scan.*` (inside device scanning) | yes | yes | mark the device not trusted and tell the owner, who can quarantine or contain it by hardware address |
 | | `lateral.bruteforce` (inside device guessing passwords) | yes, on the targeted host | yes | observe and escalate |
 | | ARP or DHCP spoofing | no | no | **gap**: link layer, v0.2 |
 | **Exfiltration** | large or unusual uploads to a new destination | flow only | no | **gap**: v0.2 volume baselines per device and destination |

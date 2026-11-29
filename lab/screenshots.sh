@@ -5,7 +5,7 @@
 # never printed.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-out=docs/screenshots
+out="${OUT:-docs/screenshots}"
 port="${PORT:-7845}"
 browser="${CHROME:-}"
 for c in chrome-headless-shell chromium chromium-browser google-chrome; do
@@ -35,6 +35,8 @@ shot now-dark  now 1280 1010 dark
 shot now-light now 1280 1010 light
 shot activity  activity 1280 760 dark
 shot source    'activity?s=194.26.135.84' 1280 900 dark
+shot network   network 1280 900 dark
+shot device    'network?s=192.168.1.77' 1280 900 dark
 shot coverage  coverage 1280 960 dark
 shot system    system 1280 990 dark
 shot phone     now 400 1000 dark

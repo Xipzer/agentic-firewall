@@ -32,6 +32,24 @@ type BreakGlassSpec struct {
 	NewcomerRate int
 }
 
+// DeviceHolds are a person's decisions about machines inside the network,
+// keyed by hardware address. Quarantined devices may start nothing;
+// contained devices may start connections only to the listed destinations.
+// Entries last TTL and must be renewed, so holds lapse if afw stops.
+type DeviceHolds struct {
+	Quarantine []string
+	Contain    map[string][]netip.Addr
+	TTL        time.Duration
+}
+
+// PortLocks limits new connections to the listed ports to Allow plus the
+// protected set. A port with a duration unlocks itself after that long
+// (a lock on trial); zero means until removed.
+type PortLocks struct {
+	Ports map[uint16]time.Duration
+	Allow []netip.Prefix
+}
+
 type Enforcer interface {
 	// Setup installs the ruleset idempotently, keeping live timed entries.
 	Setup(ctx context.Context, protected []netip.Prefix, observeOnly bool) error
@@ -43,6 +61,8 @@ type Enforcer interface {
 	SetTrusted(ctx context.Context, trusted []netip.Prefix) error
 	// BreakGlass turns the emergency lane on (spec != nil) or off (nil).
 	BreakGlass(ctx context.Context, spec *BreakGlassSpec) error
+	SetDeviceHolds(ctx context.Context, h DeviceHolds) error
+	SetPortLocks(ctx context.Context, l PortLocks) error
 	// Flush removes every verdict and reputation entry but keeps observing.
 	Flush(ctx context.Context) error
 	Teardown(ctx context.Context) error
@@ -61,6 +81,37 @@ type Memory struct {
 	Calls      int
 	Trusted    []netip.Prefix
 	Glass      *BreakGlassSpec
+	Holds      DeviceHolds
+	Locks      PortLocks
+}
+
+func (m *Memory) SetDeviceHolds(_ context.Context, h DeviceHolds) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Holds = h
+	return nil
+}
+
+func (m *Memory) SetPortLocks(_ context.Context, l PortLocks) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.Locks = l
+	return nil
+}
+
+// HoldOf reports the hold on a hardware address, for tests.
+func (m *Memory) HoldOf(mac string) (string, []netip.Addr) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, q := range m.Holds.Quarantine {
+		if q == mac {
+			return "quarantine", nil
+		}
+	}
+	if a, ok := m.Holds.Contain[mac]; ok {
+		return "contain", a
+	}
+	return "", nil
 }
 
 func (m *Memory) SetTrusted(_ context.Context, ps []netip.Prefix) error {
@@ -88,6 +139,7 @@ func (m *Memory) Setup(_ context.Context, protected []netip.Prefix, _ bool) erro
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.Installed, m.Protected = true, protected
+	m.Holds, m.Locks = DeviceHolds{}, PortLocks{} // a fresh table starts with none, as the kernel does
 	return nil
 }
 

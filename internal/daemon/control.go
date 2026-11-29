@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/Xipzer/agentic-firewall/internal/afp"
@@ -223,6 +224,37 @@ func (d *Daemon) ServeControl(ctx context.Context, path string, onPanic func()) 
 		}
 		v, err := d.Unblock(r.Context(), r.URL.Query().Get("subject"), grace)
 		reply(w, v, err)
+	})
+	mux.HandleFunc("GET /devices", func(w http.ResponseWriter, r *http.Request) { reply(w, d.NetworkView().Devices, nil) })
+	mux.HandleFunc("GET /doors", func(w http.ResponseWriter, r *http.Request) {
+		v := d.NetworkView()
+		reply(w, map[string]any{"doors": v.Doors, "locked_ports_answer": map[string]any{"own_network": v.OwnNetwork, "listed": v.Listed, "plus": "the never-blocked list"}}, nil)
+	})
+	mux.HandleFunc("POST /device", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		v, err := d.DeviceAction(r.Context(), q.Get("q"), q.Get("do"), q.Get("force") != "")
+		reply(w, v, err)
+	})
+	mux.HandleFunc("POST /lock", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		port, err := strconv.ParseUint(q.Get("port"), 10, 16)
+		if err != nil {
+			reply(w, nil, errors.New("that is not a port"))
+			return
+		}
+		switch q.Get("do") {
+		case "lock":
+			err = d.LockPort(r.Context(), uint16(port), q["allow"], q.Get("from"))
+		case "keep":
+			err = d.ConfirmLock(r.Context(), uint16(port), q.Get("force") != "")
+		case "unlock":
+			err = d.UnlockPort(r.Context(), uint16(port))
+		case "intended":
+			err = d.DoorIntended(uint16(port), true)
+		default:
+			err = errors.New("want lock, keep, unlock or intended")
+		}
+		reply(w, d.NetworkView().Doors, err)
 	})
 	mux.HandleFunc("POST /panic", func(w http.ResponseWriter, r *http.Request) {
 		err := d.Panic(r.Context())

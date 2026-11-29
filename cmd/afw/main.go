@@ -23,6 +23,7 @@ import (
 	"github.com/Xipzer/agentic-firewall/internal/afp"
 	"github.com/Xipzer/agentic-firewall/internal/config"
 	"github.com/Xipzer/agentic-firewall/internal/daemon"
+	"github.com/Xipzer/agentic-firewall/internal/device"
 	"github.com/Xipzer/agentic-firewall/internal/enforce"
 	"github.com/Xipzer/agentic-firewall/internal/graph"
 )
@@ -42,6 +43,12 @@ Usage:
   afw mode     shadow|enforce [-c ...]    switch mode live
   afw unblock  <ip|cidr> [-grace 1h]      lift an action and hold the subject in grace
   afw breakglass on|off [-c ...]          emergency lane: trusted first, newcomers capped
+  afw devices                             machines inside the network, and whether afw still trusts them
+  afw device   <address> quarantine|contain|release|trust [-force]
+                                          hold a device (it can start nothing, or only what it usually does), or clear it
+  afw doors                               which of your ports the internet has reached, and which are locked
+  afw lock     <port> [-allow a,b]        lock a port to your own network and listed addresses, on trial
+  afw lock     <port> keep|off|intended   keep a trial lock, remove a lock, or mark an open admin port as meant
   afw analyst resume [-c ...]             lift a suspension of the model adviser after checking it
   afw panic    [-c config.yaml]           remove every afw rule from the kernel now
   afw replay   <observations.jsonl> [-c]  run recorded traffic through the fast tier offline
@@ -62,6 +69,8 @@ func main() {
 	pack := fs.Bool("pack", false, "graph: print the bounded context pack an analyst agent receives")
 	journalPath := fs.String("journal", "", "graph: build from this journal instead of asking the daemon")
 	listen := fs.String("listen", "127.0.0.1:7844", "demo: address for the interface")
+	allow := fs.String("allow", "", "lock: outside addresses that may still connect, comma-separated")
+	force := fs.Bool("force", false, "device, lock: go ahead without the usual proof")
 	positional := parseInterleaved(fs, args)
 	var err error
 	switch cmd {
@@ -97,6 +106,34 @@ func main() {
 	case "breakglass":
 		err = need(positional, 1, func() error {
 			return control(*cfgPath, http.MethodPost, "/breakglass", url.Values{"state": {positional[0]}})
+		})
+	case "devices":
+		err = control(*cfgPath, http.MethodGet, "/devices", nil)
+	case "doors":
+		err = control(*cfgPath, http.MethodGet, "/doors", nil)
+	case "device":
+		err = need(positional, 2, func() error {
+			q := url.Values{"q": {positional[0]}, "do": {positional[1]}}
+			if *force {
+				q.Set("force", "1")
+			}
+			return control(*cfgPath, http.MethodPost, "/device", q)
+		})
+	case "lock":
+		err = need(positional, 1, func() error {
+			q := url.Values{"port": {positional[0]}, "do": {"lock"}, "from": {sshPeer()}}
+			if len(positional) > 1 {
+				q.Set("do", map[string]string{"keep": "keep", "off": "unlock", "intended": "intended"}[positional[1]])
+			}
+			for _, a := range strings.Split(*allow, ",") {
+				if strings.TrimSpace(a) != "" {
+					q.Add("allow", strings.TrimSpace(a))
+				}
+			}
+			if *force {
+				q.Set("force", "1")
+			}
+			return control(*cfgPath, http.MethodPost, "/lock", q)
 		})
 	case "panic":
 		err = panicCmd(*cfgPath)
@@ -166,6 +203,7 @@ func run(cfgPath string) error {
 	daemon.Version = version
 	d := daemon.New(cfg, log)
 	d.OnPanic = stop
+	d.Neigh = device.ReadNeighbours
 	if err := d.Init(); err != nil {
 		return err
 	}
@@ -247,6 +285,39 @@ func control(cfgPath, method, path string, q url.Values) error {
 		return errors.New(resp.Status)
 	}
 	return nil
+}
+
+// sshPeer finds the address this command is being run from, when it is run
+// over SSH, so a lock can refuse to shut out the person asking for it. sudo
+// drops the SSH variables, so the shells above this process are checked too.
+func sshPeer() string {
+	pid := os.Getpid()
+	for i := 0; i < 8 && pid > 1; i++ {
+		env, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+		if err != nil {
+			break
+		}
+		for _, kv := range strings.Split(string(env), "\x00") {
+			if v, ok := strings.CutPrefix(kv, "SSH_CONNECTION="); ok {
+				if f := strings.Fields(v); len(f) > 0 {
+					return f[0]
+				}
+			}
+		}
+		stat, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+		if err != nil {
+			break
+		}
+		// "pid (comm) state ppid ...": comm may contain spaces, so cut after the last ')'.
+		f := strings.Fields(string(stat)[strings.LastIndexByte(string(stat), ')')+1:])
+		if len(f) < 2 {
+			break
+		}
+		if _, err := fmt.Sscan(f[1], &pid); err != nil {
+			break
+		}
+	}
+	return ""
 }
 
 // panicCmd asks the daemon to tear down, then deletes the table directly in

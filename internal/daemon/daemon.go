@@ -24,7 +24,9 @@ import (
 	"github.com/Xipzer/agentic-firewall/internal/config"
 	"github.com/Xipzer/agentic-firewall/internal/coverage"
 	"github.com/Xipzer/agentic-firewall/internal/crosstalk"
+	"github.com/Xipzer/agentic-firewall/internal/device"
 	"github.com/Xipzer/agentic-firewall/internal/enforce"
+	"github.com/Xipzer/agentic-firewall/internal/exposure"
 	"github.com/Xipzer/agentic-firewall/internal/fast"
 	"github.com/Xipzer/agentic-firewall/internal/graph"
 	"github.com/Xipzer/agentic-firewall/internal/guard"
@@ -53,6 +55,19 @@ type Daemon struct {
 	Graph     *graph.Graph
 	Tarpit    *canary.Tarpit
 	Incidents *incident.Grouper
+	// Devices is the register of machines inside the network; Doors is what
+	// the outside has reached, and which ports are locked.
+	Devices *device.Registry
+	Doors   *exposure.Ledger
+	// Neigh reads the kernel's neighbour table. Nil means no hardware
+	// addresses are known, so devices can be flagged but not held.
+	Neigh func() []device.Neighbour
+	// NoState stops the daemon reading or writing its state directory (replay).
+	NoState   bool
+	adminPort map[uint16]bool
+	lockProof map[uint16]exposure.Visit
+	never     []netip.Prefix
+	neverAt   time.Time
 	// Now is the clock; replaceable in tests.
 	Now func() time.Time
 
@@ -133,6 +148,7 @@ func (d *Daemon) Init() error {
 		d.Tarpit = canary.New(canary.Config{Ports: d.Cfg.Canary.Ports, Listen: d.Cfg.Canary.Listen,
 			Hold: d.Cfg.Canary.Hold.D(), MaxConns: d.Cfg.Canary.MaxConns}, d.Log)
 	}
+	d.initNetwork()
 	d.Graph = graph.New(0)
 	d.act = &activity{}
 	n := 0
@@ -195,11 +211,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.Feeds.LoadCache()
 	d.pushReputation(ctx)
+	if d.Neigh != nil {
+		d.Devices.Neighbours(d.Neigh(), d.started)
+	}
+	d.pushNetwork(ctx)
 	var wg sync.WaitGroup
 	start := func(f func()) { wg.Add(1); go func() { defer wg.Done(); f() }() }
 	start(func() { d.applier(ctx) })
 	start(func() { d.feedLoop(ctx) })
 	start(func() { d.housekeeping(ctx) })
+	start(func() { d.neighbourLoop(ctx) })
 	if d.Tarpit != nil {
 		start(func() { d.Tarpit.Run(ctx) })
 	}
@@ -234,6 +255,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.running.Store(false)
 	wg.Wait()
 	d.saveTrust()
+	d.saveNetwork()
 	d.Journal.Flush()
 	close(d.done)
 	if d.Cfg.NFT.OnExit == "teardown" && !d.panicked {
@@ -275,6 +297,7 @@ func (d *Daemon) ingest(ev fast.Event) {
 	d.Engine.Ingest(ev)
 	dir := d.Engine.Direction(ev.Src.Addr().Unmap(), ev.Dst.Addr().Unmap())
 	d.Ledger.Observe(ev, dir)
+	d.observeNetwork(ev, dir)
 	if d.Cfg.Log.Observations == "all" {
 		d.record(ev.Observation(afp.Source{Tier: afp.TierDataplane, Agent: "sensor", Node: d.Cfg.Node}, dir))
 	}
@@ -343,6 +366,7 @@ func (d *Daemon) tick(ctx context.Context, now time.Time) {
 	for _, dec := range d.Engine.Tick(now) {
 		d.decide(dec, now)
 	}
+	d.networkTick(ctx, now)
 }
 
 // decide runs one decision through the rails and out to every consumer.
@@ -367,6 +391,7 @@ func (d *Daemon) decide(dec fast.Decision, now time.Time) *afp.Verdict {
 	} else if v.Class != "" {
 		d.Ledger.Classified(assetOf(dec), v.Class, now)
 	}
+	d.flagDevice(dec, now)
 	if out.Enforce && (v.Action == afp.ActionDrop || v.Action == afp.ActionThrottle) {
 		ttl, _ := afp.ParseTTL(v.TTL)
 		select {
@@ -564,6 +589,7 @@ func (d *Daemon) setMode(ctx context.Context, mode string) error {
 	d.record(map[string]any{"afp": afp.Version, "type": "event", "ts": d.Now().UTC(), "event": "mode", "mode": mode, "node": d.Cfg.Node})
 	if mode == "enforce" {
 		d.pushReputation(ctx)
+		d.pushNetwork(ctx) // the table was rebuilt: holds and locks go back in
 	}
 	return nil
 }

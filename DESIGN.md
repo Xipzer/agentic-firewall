@@ -197,6 +197,7 @@ Lower tiers never block on higher tiers. Model tiers are **advisers, not command
 ## Roadmap
 
 1. **v0.1** (built) AFP schemas, single-node host or gateway on nftables, fast-tier heuristics (rate, scans, handshake failures, short sessions, reputation), safety rails, crosstalk between nodes, JSON log, offline replay, kernel lab tests.
+   Added after the November 2026 breach review ([docs/incidents-2026-11.md](docs/incidents-2026-11.md)): a register of inside devices keyed by hardware address, with lasting distrust on proven evidence and owner-only quarantine and containment; a list of ports the outside has reached; and owner-only port locks that run on trial ([docs/devices-and-doors.md](docs/devices-and-doors.md)).
 2. **v0.2** Reordered for machine-speed attackers ([docs/agentic-attackers.md](docs/agentic-attackers.md)): authentication log sensors, incident linking across devices, egress volume baselines, richer decoys and quarantine with link-layer proof. Basic decoy ports and intrusion-chain detection already shipped in v0.1.
 3. **v0.3** Slow tier with a local LLM, explanations and the rule compiler.
 4. **v0.4** Replay harness and calibration against labelled attack datasets (CIC-IDS, UNSW-NB15): recall per attack class at a fixed false-positive budget, with thresholds calibrated so every high-severity class is recovered, the way agentic pentests are calibrated against human results. Replays are exactly deterministic (tested), so a calibration result is reproducible.

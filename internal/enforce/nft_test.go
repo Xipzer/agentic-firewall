@@ -40,7 +40,21 @@ func TestRulesetShape(t *testing.T) {
 	if strings.Contains(rs, "daddr @drop4") || strings.Contains(rs, "daddr @drop6") {
 		t.Error("verdict drops must not match destinations")
 	}
+	// Holds and locks sit after the protected accept, and only ever cut what
+	// the subject starts, so a held device can still be reached and cleaned.
+	for _, want := range []string{"ether saddr @qmac ct direction original jump hold_q", "ether saddr @cmac ct direction original jump hold_c",
+		"ct state new meta l4proto { tcp, udp } th dport @lockp jump lock", "udp dport { 67, 547 } return"} {
+		if !strings.Contains(obs, want) && !strings.Contains(rs, want) {
+			t.Errorf("ruleset lacks %q", want)
+		}
+	}
+	if strings.Index(obs, "@protect4 accept") > strings.Index(obs, "@qmac") || strings.Index(obs, "@protect4 accept") > strings.Index(obs, "@lockp") {
+		t.Error("protected accept must come before holds and locks")
+	}
 	shadow := n.Ruleset(nil, true)
+	if strings.Contains(shadow, "jump hold_q") || strings.Contains(shadow, "jump lock") {
+		t.Error("shadow ruleset must not hold devices or lock ports")
+	}
 	if strings.Contains(shadow, " drop\n") || !strings.Contains(shadow, "log group 7") {
 		t.Errorf("shadow ruleset must observe and never drop:\n%s", shadow)
 	}
@@ -81,5 +95,32 @@ func TestReputationScriptIsAtomicAndCollapsed(t *testing.T) {
 	s := (*scripts)[0]
 	if strings.Count(s, "flush set") != 6 || strings.Contains(s, "45.9.20.7") {
 		t.Fatalf("script:\n%s", s)
+	}
+}
+
+// Hardware addresses come from the neighbour table, which other machines on
+// the network write to. Nothing but a plain address may reach an nft script.
+func TestHoldAndLockScriptsTakeOnlyCleanValues(t *testing.T) {
+	n, _ := fakeNFT()
+	a4, a6 := netip.MustParseAddr("192.168.1.10"), netip.MustParseAddr("2001:db8::10")
+	s := n.DeviceHoldsScript(DeviceHolds{TTL: 10 * time.Minute,
+		Quarantine: []string{"02:00:00:00:00:77", "02:00:00:00:00:78 }; flush ruleset; #", "AA:BB:CC:DD:EE:FF", ""},
+		Contain:    map[string][]netip.Addr{"02:00:00:00:00:50": {a4, a6, {}}, "evil\n": {a4}}})
+	for _, want := range []string{"flush set inet afw qmac", "add element inet afw qmac { 02:00:00:00:00:77 timeout 600s }",
+		"add element inet afw cmac { 02:00:00:00:00:50 timeout 600s }", "callow4 { 02:00:00:00:00:50 . 192.168.1.10 timeout 600s }",
+		"callow6 { 02:00:00:00:00:50 . 2001:db8::10 timeout 600s }"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("script lacks %q:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "ruleset") || strings.Contains(s, "evil") || strings.Contains(s, "AA:BB") || strings.Count(s, "add element") != 4 {
+		t.Errorf("unclean value reached the script:\n%s", s)
+	}
+	l := n.PortLocksScript(PortLocks{Ports: map[uint16]time.Duration{22: 0, 3389: 10 * time.Minute}, Allow: []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fd00::/8")}})
+	for _, want := range []string{"flush set inet afw lockp", "add element inet afw lockp { 22 }", "add element inet afw lockp { 3389 timeout 600s }",
+		"add element inet afw lockok4 { 192.168.0.0/16 }", "add element inet afw lockok6 { fd00::/8 }"} {
+		if !strings.Contains(l, want) {
+			t.Errorf("lock script lacks %q:\n%s", want, l)
+		}
 	}
 }

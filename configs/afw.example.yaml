@@ -29,9 +29,28 @@ auto_protect: true
 # LAN ranges. Default: RFC1918, CGNAT, link-local and IPv6 ULA/link-local.
 # internal: [192.168.1.0/24, fd00::/8]
 
-# Internal devices are capped at this action; anything stronger (quarantine)
-# is escalated for a higher tier or a human. observe | throttle | drop
+# The most afw will do to an inside device by itself. Holding a device
+# (quarantine or contain) is always a person's decision. observe | throttle | drop
 internal_max_action: observe
+
+# Name the machines that matter. afw tells you when one stops being
+# trustworthy; holding it (afw device <address> quarantine|contain) is your
+# decision. A critical device is never cut off without a second confirmation;
+# contain it instead and it keeps working with the places it already used.
+# Prefer mac: it follows the machine when its address changes.
+# devices:
+#   - name: Heating controller
+#     mac: "aa:bb:cc:dd:ee:50"
+#     critical: true
+#   - name: Front door camera
+#     addr: 192.168.1.77
+
+# Port locks (afw lock <port>) limit new connections to your own network, the
+# protected list above and the outside addresses listed here. Every new lock
+# runs on trial and removes itself unless you keep it.
+# lock:
+#   allow: [203.0.113.7]   # for example your office or home address
+#   trial: 10m
 
 # Ports you publish to the internet. Bursts to them count at a tenth.
 service_ports: []

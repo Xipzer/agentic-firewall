@@ -38,6 +38,8 @@ Check from a second device that your normal use still works before confirming. Y
 
 Add a few ports that nothing on the box serves (`canary.ports` in the config). Anything that completes a connection to one is blocked within about a tenth of a second. From another machine, `nc <pi> 2323` should hang, and `afw status` should show the touch. Unblock yourself with `afw unblock <your-ip>`.
 
+Then look at your own side: `afw doors` lists the ports an outside address has connected to, and `afw devices` lists the machines on your network and whether afw still trusts them. Both only report. Locking a port or holding a device is yours to decide ([devices-and-doors.md](devices-and-doors.md)).
+
 ## 3. Gateway, then crosstalk
 
 Set `role: gateway` only once host mode has been quiet. To run both layers, give each node `crosstalk.peers` entries for the other and the same key file (`openssl rand -hex 32`).

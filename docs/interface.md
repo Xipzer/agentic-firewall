@@ -18,6 +18,14 @@ All from `afw demo`: simulated traffic, nothing real. Regenerate them with `lab/
 
 ![Source panel: the address, blocked with time left, the attack as a path from scanning to guessing passwords to hitting a decoy, evidence bars with one striped as could be faked, and its history](screenshots/source.png)
 
+**Network.** Your own side: the doors the outside has reached, and the devices inside.
+
+![Network view: one device is not trusted; three ports reached from the internet, SSH open with a lock button, remote desktop locked to your network; five devices inside, the front door camera marked not trusted](screenshots/network.png)
+
+**One device.** Why afw stopped trusting it, and the two holds.
+
+![Device panel: the front door camera is not trusted, with the evidence against it, and buttons to contain it, quarantine it or mark it clean](screenshots/device.png)
+
 **Coverage.** What afw cannot do, stated up front.
 
 ![Coverage view: eight gaps in twenty-nine attack types, a grid of squares coloured handled, partly or gap with counts, and the most targeted services as bars](screenshots/coverage.png)
@@ -57,6 +65,7 @@ Built to be read at a glance. It looks like a ruled ledger, not a stack of cards
 |---|---|---|
 | **Now** | Is everything all right? | One large headline. Three numbers: blocked, slowed, watched. A strip of the last hour, one bar a minute. What needs you, each with one button. One line per restricted source, whose underline drains as its time runs out |
 | **Activity** | What has afw decided? | One line per attacker: time, a square for how hard afw acted, the address, a pictogram and two words for the kind of attack |
+| **Network** | What is mine, and who can reach it? | One headline. The ports an outside address has connected to, with a lock button on admin ports. The devices inside, with the ones afw no longer trusts first |
 | **A source** (opens over any view) | What is this address? | Its state and time left, the attack as a path with arrows, each piece of evidence with a bar for how much it counted (striped when it could be faked), then its history |
 | **Coverage** | What can afw not do? | A headline count of gaps. One square per attack type: green handled, half-amber partly, red a gap, with a number where it has been seen here. Your most targeted services as bars |
 | **System** | Is afw itself healthy? | One headline, one line per part, switches for blocking and emergency mode, and the off switch |

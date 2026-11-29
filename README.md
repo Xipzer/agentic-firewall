@@ -22,7 +22,7 @@ Agentic Firewall is built for it: it decides and acts in the kernel within a fra
 Security is moving to a nightclub model. Every network gets a door staff of agents that:
 
 - **Watch** traffic continuously and decide who gets in.
-- **Remediate** instantly: drop, rate-limit, quarantine or reroute to decoys.
+- **Remediate** instantly: drop or rate-limit attackers, and tarpit them on decoys. Inside your network it tells you which device stopped being trustworthy and lets you quarantine or contain it ([docs/devices-and-doors.md](docs/devices-and-doors.md)).
 - **Reason** about why something was allowed or blocked, and learn from it.
 
 There is no open protocol or framework for this yet. This repo aims to be it.
@@ -54,6 +54,7 @@ Heuristics scale from simple (rate, reputation, geo) to non-trivial (behavioural
 - **Host or gateway, or both**: the same engine runs in either place, and nodes share verdicts over signed **crosstalk** as advice, not commands.
 - **Safety rails**: protected subjects (auto-detected), spoof-aware actions, action budgets, TTLs, shadow mode, probation and `afw panic`.
 - **Built for machine-speed attackers**: decoy ports block a prober on one touch in about 0.1 s and tarpit its connection; a source that moves through stages (scan, guess passwords, touch a decoy) is named as an intrusion chain and escalated as critical.
+- **Watches your own side too**: it remembers, by hardware address, which inside device proved hostile, and you can quarantine it or, if it is essential, contain it to the places it already used. It lists the ports the outside has actually reached and lets you lock an admin port to your own addresses, on trial. afw only reports here; every cut is your decision ([docs/devices-and-doors.md](docs/devices-and-doors.md)).
 - **Does not trust its own AI**: any model it consults is assumed compromisable. Its advice is unproven evidence that can slow an already-flagged source, never block or unblock, and three dishonest answers suspend it.
 - **A small interface for a person**: what needs you, what is restricted and why, every decision, the known gaps, and the controls. Try it with `go run ./cmd/afw demo` ([docs/interface.md](docs/interface.md)).
 - **Cheap by design**: the kernel and heuristics handle floods with no model calls. Escalations fold into one incident per campaign, model attention is rationed, and it goes first to what a coverage ledger says is new.

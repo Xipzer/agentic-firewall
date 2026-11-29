@@ -119,19 +119,24 @@ Honest scope first: afw is a network firewall. Of the six doors, it can act on *
 
 | Door | Can afw help? | How |
 |---|---|---|
-| 3. Exposed admin or test doors | **Yes, directly** | Today: decoys and chain detection catch the scanning and probing that precede these. **Missing:** telling the owner what is exposed, and closing management ports to everyone but trusted addresses |
-| 1 and 2. Stolen keys used from elsewhere | Partly | The theft happens in someone else's cloud. On your own network afw could notice a device suddenly sending far more data out than usual. **Not built** (roadmap: outgoing volume baselines) |
+| 3. Exposed admin or test doors | **Yes, directly** | Decoys and chain detection catch the scanning and probing that precede these. The door list tells the owner what the outside has reached, and a port lock closes an admin port to everyone but the owner's addresses |
+| 1 and 2. Stolen keys used from elsewhere | Partly | The theft happens in someone else's cloud. On your own network afw marks a device that proves hostile as not trusted and lets the owner quarantine or contain it. It does not yet notice unusually large uploads |
 | 4. Third-party scripts | No | Happens in visitors' browsers |
 | 5. People | No, except its own operator | afw's own controls already follow rules 3 and 5 above |
 | 6. Old data | No | |
 | 7. Self-harm | **Yes** | Already the centre of the design |
 
-### Proposed next builds, in order
+### What was built from this, and what was not
 
-1. **Exposure report.** `afw exposure`: list every service this machine or network offers to the internet, flag management and test ports, and put it on the Now view. Door 3 was the most repeated cause with a known fix, and Radware, Palo Alto and ZOZO would each have seen one line.
-2. **Management lock.** Ports marked as management accept connections only from protected and trusted addresses; everyone else is dropped and counted. On by default for the usual admin ports.
-3. **Patch pressure.** Watch the list of flaws known to be exploited ([CISA KEV](https://www.cisa.gov/known-exploited-vulnerabilities-catalog)); when one names software afw can see on the network, raise sensitivity on that port and tell the owner. The Check Point case was a four-month-old patched flaw.
-4. **Outgoing volume baselines** per device (already on the roadmap), because read-only theft breaks nothing and is otherwise silent.
+Each proposal was weighed on one question: does it make a real difference to the person running afw, without costing them more attention than it saves? Details in [devices-and-doors.md](devices-and-doors.md).
+
+| Proposal | Decision | Why |
+|---|---|---|
+| **Exposure report** | **Built**, as the door list | Costs the owner nothing: one question per admin port, once. It lists only ports an outside address has actually connected to, so it cannot cry wolf |
+| **Management lock** | **Built**, opt-in and on trial | The one measure here that would have stopped door 3 outright. On by default it would lock owners out, so it is never automatic, refuses to shut out the person setting it, and removes itself unless kept |
+| **Knowing when an inside device is no longer trustworthy** (added by Xipz) | **Built** | Doors 1, 2 and 5 all end with one compromised machine or login reaching everything. afw now remembers, by hardware address, which devices proved hostile, and the owner can quarantine one or, if it is essential, contain it to the places it already used |
+| **Patch pressure** | **Not built** | afw sees ports, not software versions. The alerts would be either constant or dependent on an inventory kept by hand |
+| **Outgoing volume baselines** | **Not built yet** | High false-alarm cost (backups, photo sync) for a theft pattern that mostly happens in cloud accounts afw cannot see |
 
 ## Who was early
 

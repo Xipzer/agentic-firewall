@@ -52,15 +52,39 @@ type Config struct {
 	BreakGlass     BreakGlass `yaml:"breakglass"`
 	Analyst        Analyst
 	Canary         Canary
-	UI             UI `yaml:"ui"`
-	Feeds          []Feed
-	Crosstalk      Crosstalk
-	Log            Log
-	NFT            NFT
-	ControlSocket  string `yaml:"control_socket"`
-	StateDir       string `yaml:"state_dir"`
-	protected      []netip.Prefix
-	internal       []netip.Prefix
+	// Devices names machines inside the network. Marking one critical means
+	// afw will not cut it off without an explicit second confirmation.
+	Devices       []DeviceLabel `yaml:"devices"`
+	Lock          Lock          `yaml:"lock"`
+	UI            UI            `yaml:"ui"`
+	Feeds         []Feed
+	Crosstalk     Crosstalk
+	Log           Log
+	NFT           NFT
+	ControlSocket string `yaml:"control_socket"`
+	StateDir      string `yaml:"state_dir"`
+	protected     []netip.Prefix
+	internal      []netip.Prefix
+	lockAllow     []netip.Prefix
+}
+
+// DeviceLabel identifies a device by hardware address (preferred: it
+// survives a change of IP) or by address.
+type DeviceLabel struct {
+	Name     string `yaml:"name"`
+	MAC      string `yaml:"mac"`
+	Addr     string `yaml:"addr"`
+	Critical bool   `yaml:"critical"`
+}
+
+// Lock configures port locks. Which ports are locked is decided at run time
+// (`afw lock`), because each lock has to prove itself on trial first.
+type Lock struct {
+	// Allow lists outside addresses that may still reach locked ports. The
+	// internal ranges and the protected list are always allowed.
+	Allow []string `yaml:"allow"`
+	// Trial is how long a new lock lasts unless it is confirmed.
+	Trial Duration `yaml:"trial"`
 }
 
 type Heuristics struct {
@@ -227,6 +251,7 @@ func Default() Config {
 			PerSourceRate: "2/second", Sensitivity: 2, BudgetFactor: 4},
 		Analyst: Analyst{PerHour: 10, PerDay: 50, IncidentWindow: Duration(30 * time.Minute),
 			Provider: "analyst", Trust: 0.6, ProposalsPerHour: 30},
+		Lock:          Lock{Trial: Duration(10 * time.Minute)},
 		Crosstalk:     Crosstalk{MaxSkew: Duration(2 * time.Minute), MaxTTL: Duration(time.Hour), PerMinute: 120},
 		Log:           Log{Path: "/var/log/afw/afw.jsonl", MaxMB: 50, Keep: 5, Observations: "evidence"},
 		NFT:           NFT{Binary: "nft", Table: "afw", LogGroup: 7, LogRate: 1000, OnExit: "keep"},
@@ -325,6 +350,16 @@ func (c *Config) Validate() error {
 			errs = append(errs, errors.New("canary: port 0 is not valid"))
 		}
 	}
+	if c.Lock.Trial.D() < time.Minute || c.Lock.Trial.D() > time.Hour {
+		errs = append(errs, errors.New("lock: trial must be between 1m and 1h"))
+	}
+	for _, dv := range c.Devices {
+		_, merr := net.ParseMAC(dv.MAC)
+		_, aerr := netip.ParseAddr(dv.Addr)
+		if dv.Name == "" || (dv.MAC == "") == (dv.Addr == "") || dv.MAC != "" && merr != nil || dv.Addr != "" && aerr != nil {
+			errs = append(errs, fmt.Errorf("device %q: needs a name and either mac or addr", dv.Name))
+		}
+	}
 	if c.MaxSubjects < 128 {
 		errs = append(errs, errors.New("max_subjects must be at least 128"))
 	}
@@ -367,8 +402,14 @@ func (c *Config) Validate() error {
 	if c.internal, err = parseList(internal); err != nil {
 		errs = append(errs, fmt.Errorf("internal: %w", err))
 	}
+	if c.lockAllow, err = parseList(c.Lock.Allow); err != nil {
+		errs = append(errs, fmt.Errorf("lock.allow: %w", err))
+	}
 	return errors.Join(errs...)
 }
+
+// LockAllow is the configured list of outside addresses locked ports still answer.
+func (c *Config) LockAllow() []netip.Prefix { return c.lockAllow }
 
 func parseList(ss []string) ([]netip.Prefix, error) {
 	var out []netip.Prefix

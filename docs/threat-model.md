@@ -15,7 +15,7 @@ The guiding rule: **a firewall that can be tricked into blocking the wrong thing
 | Login brute force (SSH, RDP, SMB...) | `short_sessions` (completed handshakes, so not spoofable); sensitive ports count double | Drop | `TestSSHBruteForceIsDropped`, lab |
 | Known-bad infrastructure | Reputation feeds in the kernel | Drop or throttle per feed | `TestManager*`, lab `TestLabLargeReputationLoad` |
 | Compromised IoT device beaconing to C2 | Egress match on drop feeds (`repout`) | Drop outbound | ruleset test |
-| Compromised LAN device scanning | Internal subject: fan-out with 8x thresholds, handshake failures | Observe and escalate as "possible compromise" (quarantine is a higher-tier call) | guard `internal host` case |
+| Compromised LAN device scanning | Internal subject: fan-out with 8x thresholds, handshake failures | Observe and escalate as "possible compromise" (the device is marked not trusted until a person clears it; holding it is the owner's call, see [devices-and-doors.md](devices-and-doors.md)) | guard `internal host` case |
 | Persistent attacker | Offence count per subject | TTL 10m, 40m, 2h40m, 10h40m, capped at 24h | `TestRepeatOffenderTTLGrowsAndCaps` |
 
 ## 2. Second order: turning the firewall against its owner
@@ -73,6 +73,6 @@ Nodes run independently and only *advise* each other.
 - **UDP floods and amplification** are counted (rate, fan-out) but never dropped, by design, since all UDP evidence is spoofable. Upstream or ISP mitigation is the real fix.
 - **Anti-spoofing with full bogons** on the WAN ingress needs interface awareness (which side is the internet). Planned for v0.2.
 - **Encrypted DNS and SNI context** is not used yet.
-- **Quarantine and decoy rerouting** are medium-tier actions (v0.2); v0.1 escalates instead.
+- **Quarantine and containment** of inside devices exist as a person's decision only ([devices-and-doors.md](devices-and-doors.md)). **Decoy rerouting** is still to come.
 - **Thresholds are not yet tuned on real home traffic.** Run in shadow first; the replay tool exists to tune them on your own captures.
 - Running afw on a box that also runs Docker or ufw works (separate table, earlier hook priority), but other tables' rules still apply after ours.

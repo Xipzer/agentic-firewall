@@ -794,7 +794,12 @@ func (e *Engine) signals(s *subject, now time.Time) []afp.Signal {
 		ratio := math.Min(1, float64(fails)/float64(attempts))
 		if ratio >= 0.5 {
 			w := ramp(float64(fails), float64(h.FailMin)*f, float64(h.FailMin)*10*f) * ratio
-			add("handshake_fail", w, true, "%d of %d connection attempts never completed in %s", fails, attempts, words(failWindow))
+			if fails > attempts {
+				// Failures are counted when they time out, so some belong to attempts made before this window.
+				add("handshake_fail", w, true, "%d connection attempts never completed in %s", fails, words(failWindow))
+			} else {
+				add("handshake_fail", w, true, "%d of %d connection attempts never completed in %s", fails, attempts, words(failWindow))
+			}
 		}
 	}
 	short := s.short.sum(now)

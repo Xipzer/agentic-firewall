@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -205,6 +206,8 @@ type Attention struct {
 	Subject string   `json:"subject,omitempty"`
 	Sources []string `json:"sources,omitempty"`
 	Since   string   `json:"since,omitempty"`
+	// Ready says the action named by Do can be taken now.
+	Ready bool `json:"ready,omitempty"`
 }
 
 type Restricted struct {
@@ -260,7 +263,9 @@ func (d *Daemon) uiState(ctx context.Context, readOnly bool) uiState {
 	var lvl posture.Level
 	var reasons []string
 	var holds time.Time
+	var network []Attention
 	d.do(func() {
+		network = d.networkAttention(now)
 		active = d.Engine.ActiveList(now)
 		lvl, reasons, holds = d.Posture.Level(), d.Posture.Reasons, d.Posture.Until()
 		s.KnownUsers = len(d.Engine.Trusted(now))
@@ -294,15 +299,18 @@ func (d *Daemon) uiState(ctx context.Context, readOnly bool) uiState {
 		add(Attention{Level: "act", Title: "The AI adviser was suspended",
 			Detail: "It gave answers an honest adviser would not, so its influence was undone. Check the provider before resuming it.", Do: "adviser-resume"})
 	}
+	s.Attention = append(s.Attention, network...)
 	incs := d.Incidents.Open()
 	sort.Slice(incs, func(i, j int) bool { return incs[i].Last.After(incs[j].Last) })
 	handled := 0
 	for _, inc := range incs {
-		// Only what a person has to decide belongs here: critical incidents,
-		// and anything about a device inside the network, which afw watches
-		// but will not block. The rest afw has already dealt with.
-		inside := strings.HasPrefix(inc.Class, "lateral.") || strings.HasPrefix(inc.Class, "c2.")
-		if inc.Priority != "critical" && !inside {
+		// Only what a person has to decide belongs here: critical incidents.
+		// Devices inside the network are listed above from the device
+		// register, which remembers them after the incident has closed.
+		if strings.HasPrefix(inc.Class, "lateral.") || strings.HasPrefix(inc.Class, "c2.") {
+			continue
+		}
+		if inc.Priority != "critical" {
 			handled++
 			continue
 		}
@@ -364,6 +372,8 @@ type SourceView struct {
 	Classes    []string     `json:"classes"`
 	Latest     *Decision    `json:"latest,omitempty"`
 	Timeline   []TimelineEv `json:"timeline"`
+	// Device is set when the address belongs to a machine inside the network.
+	Device *DeviceView `json:"device,omitempty"`
 }
 
 type TimelineEv struct {
@@ -390,6 +400,10 @@ func (d *Daemon) sourceView(q string) (SourceView, error) {
 	v.Inside = netx.Overlaps(p, d.internal) || netx.Overlaps(p, d.local)
 	d.do(func() {
 		v.KnownUser = d.Engine.Incumbent(p, now)
+		if dev := d.Devices.Get(strings.TrimSpace(q)); dev != nil {
+			dv := d.deviceView(dev)
+			v.Device = &dv
+		}
 		for _, a := range d.Engine.ActiveList(now) {
 			if a.Subject == p {
 				v.Restricted = &Restricted{Subject: v.Subject, Action: a.Action, Until: a.Until.UTC(), Advised: a.Advised, Unproven: a.Unproven}
@@ -507,6 +521,7 @@ func (d *Daemon) UIHandler(listen, token string, readOnly bool) http.Handler {
 		reply(w, v, err)
 	})
 	mux.HandleFunc("GET /api/coverage", func(w http.ResponseWriter, r *http.Request) { reply(w, d.Ledger.Report(d.Now()), nil) })
+	mux.HandleFunc("GET /api/network", func(w http.ResponseWriter, r *http.Request) { reply(w, d.NetworkView(), nil) })
 	mux.HandleFunc("GET /api/system", func(w http.ResponseWriter, r *http.Request) {
 		st := d.Status(r.Context())
 		reply(w, map[string]any{"status": st, "decoy_ports": d.Cfg.Canary.Ports, "peers": len(d.Cfg.Crosstalk.Peers),
@@ -538,6 +553,22 @@ func (d *Daemon) UIHandler(listen, token string, readOnly bool) http.Handler {
 			}
 		case "adviser-resume":
 			d.ResumeAdviser()
+		case "device":
+			_, err = d.DeviceAction(r.Context(), req.Subject, strings.TrimSuffix(req.Value, "!"), strings.HasSuffix(req.Value, "!"))
+		case "lock", "unlock", "lock-confirm", "door-intended":
+			port, perr := strconv.ParseUint(req.Subject, 10, 16)
+			switch {
+			case perr != nil:
+				err = errors.New("that is not a port")
+			case req.Action == "lock":
+				err = d.LockPort(r.Context(), uint16(port), strings.FieldsFunc(req.Value, func(r rune) bool { return r == ',' || r == ' ' }), "")
+			case req.Action == "unlock":
+				err = d.UnlockPort(r.Context(), uint16(port))
+			case req.Action == "lock-confirm":
+				err = d.ConfirmLock(r.Context(), uint16(port), false)
+			default:
+				err = d.DoorIntended(uint16(port), req.Value != "no")
+			}
 		case "panic":
 			if err = d.Panic(r.Context()); err == nil && d.OnPanic != nil {
 				go d.OnPanic()

@@ -28,6 +28,7 @@ import (
 
 	"github.com/Xipzer/agentic-firewall/internal/afp"
 	"github.com/Xipzer/agentic-firewall/internal/config"
+	"github.com/Xipzer/agentic-firewall/internal/device"
 	"github.com/Xipzer/agentic-firewall/internal/enforce"
 	"github.com/Xipzer/agentic-firewall/internal/fast"
 	"github.com/Xipzer/agentic-firewall/internal/sensor"
@@ -40,6 +41,103 @@ const (
 	protected = "1.1.1.1"
 	bystander = "81.2.69.160"
 )
+
+// The device tests need a second machine with its own hardware address, so
+// the test binary re-runs itself inside a second network namespace as that
+// machine. AFW_LAB_PEER says what it should do there.
+func TestMain(m *testing.M) {
+	f := strings.Fields(os.Getenv("AFW_LAB_PEER"))
+	if len(f) == 0 {
+		os.Exit(m.Run())
+	}
+	switch f[0] {
+	case "dial":
+		if err := dial(f[1], f[2], 700*time.Millisecond); err != nil {
+			os.Exit(1)
+		}
+	case "listen":
+		ln, err := net.Listen("tcp", f[1])
+		if err != nil {
+			os.Exit(1)
+		}
+		fmt.Println("ready")
+		for {
+			if c, err := ln.Accept(); err == nil {
+				c.Close()
+			}
+		}
+	}
+	os.Exit(0)
+}
+
+const (
+	peerIP, peerMAC = "10.98.0.77", "02:00:00:00:00:77"
+	gwIP, gwIP2     = "10.98.0.1", "10.98.0.2"
+)
+
+type labPeer struct {
+	t   *testing.T
+	pid string
+}
+
+// newPeer builds a second machine on a virtual cable: its own namespace,
+// its own hardware address, one address on our network.
+func newPeer(t *testing.T) *labPeer {
+	t.Helper()
+	hold := exec.Command("unshare", "-n", "sleep", "600")
+	if err := hold.Start(); err != nil {
+		t.Fatalf("second namespace: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = hold.Process.Kill()
+		_, _ = hold.Process.Wait()
+		_ = exec.Command("ip", "link", "del", "afwv0").Run()
+	})
+	p := &labPeer{t: t, pid: fmt.Sprint(hold.Process.Pid)}
+	mine, _ := os.Readlink("/proc/self/ns/net")
+	eventually(t, "second namespace to exist", 3*time.Second, func() bool {
+		theirs, err := os.Readlink("/proc/" + p.pid + "/ns/net")
+		return err == nil && theirs != mine
+	})
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(args[0], args[1:]...).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %v %s", args, err, out)
+		}
+	}
+	_ = exec.Command("ip", "link", "del", "afwv0").Run()
+	run("ip", "link", "add", "afwv0", "type", "veth", "peer", "name", "afwv1")
+	run("ip", "link", "set", "afwv1", "netns", p.pid)
+	run("ip", "addr", "add", gwIP+"/24", "dev", "afwv0")
+	run("ip", "addr", "add", gwIP2+"/24", "dev", "afwv0")
+	run("ip", "link", "set", "afwv0", "up")
+	for _, a := range [][]string{{"link", "set", "lo", "up"}, {"link", "set", "afwv1", "address", peerMAC},
+		{"addr", "add", peerIP + "/24", "dev", "afwv1"}, {"link", "set", "afwv1", "up"}} {
+		run(append([]string{"nsenter", "-t", p.pid, "-n", "ip"}, a...)...)
+	}
+	return p
+}
+
+func (p *labPeer) cmd(what string) *exec.Cmd {
+	c := exec.Command("nsenter", "-t", p.pid, "-n", os.Args[0])
+	c.Env = append(os.Environ(), "AFW_LAB_PEER="+what)
+	return c
+}
+
+// reaches reports whether the peer can open a connection to dst.
+func (p *labPeer) reaches(dst string) bool { return p.cmd("dial "+peerIP+" "+dst).Run() == nil }
+
+func (p *labPeer) listen(addr string) {
+	c := p.cmd("listen " + addr)
+	out, _ := c.StdoutPipe()
+	if err := c.Start(); err != nil {
+		p.t.Fatal(err)
+	}
+	p.t.Cleanup(func() { _ = c.Process.Kill(); _, _ = c.Process.Wait() })
+	if line, _ := bufio.NewReader(out).ReadString('\n'); !strings.Contains(line, "ready") {
+		p.t.Fatalf("peer listener did not start: %q", line)
+	}
+}
 
 func labSetup(t *testing.T) string {
 	t.Helper()
@@ -559,5 +657,213 @@ func TestLabDecoyBlocksAtMachineSpeed(t *testing.T) {
 	st = l.d.Status(context.Background())
 	if st.Decoys == nil || st.Decoys["skipped"].(int) != 1 {
 		t.Fatalf("status should show one skipped decoy port: %+v", st.Decoys)
+	}
+}
+
+// Device holds against a real kernel and a real second machine: a hold
+// follows the hardware address, cuts only what the device starts, never
+// overrides the never-blocked list, and lapses if afw stops renewing it.
+func TestLabDeviceHoldsFollowHardware(t *testing.T) {
+	nft := labSetup(t)
+	p := newPeer(t)
+	listen(t, gwIP+":8080")
+	listen(t, gwIP2+":8080")
+	p.listen(peerIP + ":9000")
+	n := enforce.NewNFT(nft, "afw", 7, 1000, "5/second")
+	ctx := context.Background()
+	if err := n.Setup(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Teardown(ctx)
+	eventually(t, "the peer to reach us before any hold", 3*time.Second, func() bool { return p.reaches(gwIP + ":8080") })
+
+	// afw reads the hardware address from the kernel; it is not told it.
+	var mac string
+	for _, nb := range device.ReadNeighbours() {
+		if nb.Addr.String() == peerIP {
+			mac = device.NormMAC(nb.MAC)
+		}
+	}
+	if mac != peerMAC {
+		t.Fatalf("neighbour table gave %q for %s, want %s", mac, peerIP, peerMAC)
+	}
+
+	hold := func(h enforce.DeviceHolds) {
+		t.Helper()
+		if h.TTL == 0 {
+			h.TTL = time.Minute
+		}
+		if err := n.SetDeviceHolds(ctx, h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold(enforce.DeviceHolds{Quarantine: []string{mac}})
+	if p.reaches(gwIP+":8080") || p.reaches(gwIP2+":8080") {
+		t.Fatal("a quarantined device opened a connection")
+	}
+	if err := dial(gwIP, peerIP+":9000", time.Second); err != nil {
+		t.Fatalf("a quarantined device must still be reachable, to be cleaned: %v", err)
+	}
+	// The hold is on the hardware, so a new address does not shed it.
+	if out, err := exec.Command("nsenter", "-t", p.pid, "-n", "ip", "addr", "add", "10.98.0.78/24", "dev", "afwv1").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if p.cmd("dial 10.98.0.78 "+gwIP+":8080").Run() == nil {
+		t.Fatal("the device escaped quarantine by taking a new address")
+	}
+
+	// Contained: only the destination it is allowed.
+	hold(enforce.DeviceHolds{Contain: map[string][]netip.Addr{mac: {netip.MustParseAddr(gwIP2)}}})
+	if !p.reaches(gwIP2 + ":8080") {
+		t.Fatal("a contained device lost a destination it is allowed")
+	}
+	if p.reaches(gwIP + ":8080") {
+		t.Fatal("a contained device reached a destination it is not allowed")
+	}
+	if err := dial(gwIP, peerIP+":9000", time.Second); err != nil {
+		t.Fatalf("a contained device must still answer: %v", err)
+	}
+
+	// The never-blocked list wins over a hold.
+	if err := n.SetProtected(ctx, []netip.Prefix{netip.MustParsePrefix(peerIP + "/32")}); err != nil {
+		t.Fatal(err)
+	}
+	hold(enforce.DeviceHolds{Quarantine: []string{mac}})
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("a hold cut off a never-blocked address")
+	}
+	_ = n.SetProtected(ctx, nil)
+
+	// afw stops renewing (it crashed): the hold lapses by itself.
+	hold(enforce.DeviceHolds{Quarantine: []string{mac}, TTL: time.Second})
+	if p.reaches(gwIP + ":8080") {
+		t.Fatal("hold not applied")
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("a hold outlived its timeout: it would survive afw crashing")
+	}
+	// Watch-only mode installs no holds at all.
+	if err := n.Setup(ctx, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	hold(enforce.DeviceHolds{Quarantine: []string{mac}})
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("a device was held in watch-only mode")
+	}
+}
+
+// The whole path on a real kernel: an inside device touches a decoy, afw
+// stops trusting it but leaves it running, the owner quarantines it, and
+// only then is it cut off.
+func TestLabCompromisedDeviceIsFlaggedThenHeldByTheOwner(t *testing.T) {
+	nft := labSetup(t)
+	p := newPeer(t)
+	listen(t, gwIP+":8080")
+	l := startLab(t, nft, "enforce", func(c *config.Config) {
+		c.Internal = []string{"10.98.0.0/24"}
+		c.Canary.Ports = []uint16{2323}
+		c.Canary.Listen = gwIP
+		c.Canary.Hold = config.Duration(time.Second)
+	})
+	l.d.do(func() { l.d.Neigh = device.ReadNeighbours })
+	eventually(t, "decoy listening", 3*time.Second, func() bool { return dial(gwIP2, gwIP+":2323", 200*time.Millisecond) == nil })
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("the peer cannot reach us at all")
+	}
+	_ = p.reaches(gwIP + ":2323")
+	state := func() (st device.State) {
+		l.d.do(func() {
+			if d := l.d.Devices.Get(peerIP); d != nil {
+				st = d.State
+			}
+		})
+		return
+	}
+	eventually(t, "the device to lose trust", 3*time.Second, func() bool { return state() == device.Untrusted })
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("afw cut off an inside device by itself")
+	}
+	l.d.do(func() { l.d.neighbours(context.Background(), device.ReadNeighbours(), time.Now()) })
+	v, err := l.d.DeviceAction(context.Background(), peerIP, "quarantine", false)
+	if err != nil || v.MAC != peerMAC {
+		t.Fatalf("quarantine: %v %+v", err, v)
+	}
+	if p.reaches(gwIP + ":8080") {
+		t.Fatal("the owner's quarantine did not take effect")
+	}
+	if _, err := l.d.DeviceAction(context.Background(), peerIP, "trust", false); err != nil {
+		t.Fatal(err)
+	}
+	if !p.reaches(gwIP + ":8080") {
+		t.Fatal("the device was not let back in")
+	}
+}
+
+// A port lock on a real kernel: strangers are refused, the owner's listed
+// address and the never-blocked list get in, a connection that was already
+// open keeps working, and a lock on trial removes itself.
+func TestLabPortLockKeepsOwnerInAndRemovesItself(t *testing.T) {
+	nft := labSetup(t)
+	listen(t, target+":2222")
+	n := enforce.NewNFT(nft, "afw", 7, 1000, "5/second")
+	ctx := context.Background()
+	if err := n.Setup(ctx, []netip.Prefix{netip.MustParsePrefix(protected + "/32")}, false); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Teardown(ctx)
+	ln, err := net.Listen("tcp", target+":2223")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(c, c); c.Close() }()
+		}
+	}()
+	open, err := (&net.Dialer{Timeout: time.Second, LocalAddr: &net.TCPAddr{IP: net.ParseIP(scanner)}}).Dial("tcp", target+":2223")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer open.Close()
+
+	allow := []netip.Prefix{netip.MustParsePrefix(bystander + "/32")}
+	if err := n.SetPortLocks(ctx, enforce.PortLocks{Ports: map[uint16]time.Duration{2222: 0, 2223: 0}, Allow: allow}); err != nil {
+		t.Fatal(err)
+	}
+	if dial(scanner, target+":2222", 600*time.Millisecond) == nil {
+		t.Fatal("a stranger got through a locked port")
+	}
+	for _, src := range []string{bystander, protected} {
+		if err := dial(src, target+":2222", time.Second); err != nil {
+			t.Fatalf("%s was locked out: %v", src, err)
+		}
+	}
+	_ = open.SetDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 4)
+	if _, err := open.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(open, buf); err != nil {
+		t.Fatalf("the lock cut a connection that was already open: %v", err)
+	}
+	if err := dial(scanner, target+":22000", 300*time.Millisecond); err != nil && !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("the lock touched a port it was not asked to: %v", err)
+	}
+	// On trial: the kernel removes it without afw.
+	if err := n.SetPortLocks(ctx, enforce.PortLocks{Ports: map[uint16]time.Duration{2222: time.Second}, Allow: allow}); err != nil {
+		t.Fatal(err)
+	}
+	if dial(scanner, target+":2222", 600*time.Millisecond) == nil {
+		t.Fatal("trial lock not applied")
+	}
+	time.Sleep(2500 * time.Millisecond)
+	if err := dial(scanner, target+":2222", time.Second); err != nil {
+		t.Fatalf("a lock on trial outlived its trial: %v", err)
 	}
 }

@@ -49,7 +49,22 @@ Now the same drop only stops that address from opening connections to us. The at
 | Poison a feed with the LAN or a giant range | Stripped by the sanitiser; a sudden large change is refused |
 | Compromise a peer | Its verdicts are weighted evidence, pass every local rail, last at most an hour and are never relayed |
 | Groom trust, then attack | Trust takes sessions on two days and only protects against forged evidence; proven abuse still drops |
-| Spoof a LAN device's address to get it "quarantined" | Internal devices are capped at observe in v0.1. Quarantine (v0.2) must require link-layer identity (MAC, switch port) and proven evidence, never IP alone |
+| Spoof a LAN device's address to get it "quarantined" | afw never holds a device by itself; only a person can, and the hold is enforced on the hardware address, not the IP ([devices-and-doors.md](devices-and-doors.md)). Internal devices are otherwise capped at observe. The original rule stands: link-layer identity (MAC, switch port) and proven evidence, never IP alone |
+
+## Holds and locks are bounded too
+
+Holding an inside device and locking a port are the two actions that can cut off something the owner needs. Both are a person's decision, never afw's, a peer's or an adviser's. The rails, each with a test in `rails.txt`:
+
+| What could go wrong | Why it cannot |
+|---|---|
+| afw quarantines an essential machine on a false alarm | afw only lowers trust and tells the owner. It never holds |
+| An attacker forges a device's address to get it marked hostile | Forgeable evidence gives "acting oddly" for a day at most. Only proven evidence gives lasting distrust |
+| The owner is tricked into holding the router | Anything on the never-blocked list, and any hardware address that answers for one, is refused. An existing hold is released the moment that becomes true |
+| A hold lands on a Wi-Fi extender and cuts off everything behind it | A hardware address answering for several IPv4 addresses cannot be held |
+| A critical device is cut off with one careless press | Needs a typed confirmation; containing it is offered first |
+| afw crashes and a held device stays cut off with no button to release it | Holds expire in the kernel after 5 minutes unless afw renews them |
+| A port lock shuts out the person who set it | It refuses if the person asking would be turned away, never cuts a connection already open, runs on trial, and can only be kept after someone it allows has got through |
+| A lock on trial outlives a crash | The kernel removes it by itself |
 
 ## Decoys and chains are bounded too
 

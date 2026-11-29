@@ -153,6 +153,17 @@
   .need .meta { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; color: var(--mute); }
 
   .restricted { --cols: auto minmax(0, 1.1fr) minmax(0, 1.4fr) auto auto; }
+
+  /* Network */
+  .doors { --cols: auto minmax(0, .9fr) minmax(0, 1.7fr) auto; }
+  .devices { --cols: auto minmax(0, 1.1fr) minmax(0, 1.5fr) auto; }
+  .doors small, .devices small, .history small { display: block; font-size: 13px; }
+  .doors small { color: var(--ink); margin-top: 3px; max-width: 62ch; }
+  .devices small, .history small { color: var(--mute); }
+  .history small { color: var(--slow); font-weight: 600; }
+  .devices .row:disabled { cursor: default; }
+  .panel .say { margin: 14px 0 0; font-weight: 400; }
+  .panel .lede { margin: 10px 0 0; }
   .activity { --cols: auto auto minmax(0, 1.1fr) minmax(0, 1.5fr) auto; }
 
   /* Activity */
@@ -232,6 +243,8 @@
     .tally { gap: 4px 16px; font-size: 15px; } .tally b { font-size: 22px; }
     .row { padding: 9px 0; } .tally .mode { margin-left: 0; width: 100%; margin-top: 8px; }
     .need { grid-template-columns: minmax(0, 1fr); } .need .acts button { flex: 1; }
+    .doors { --cols: auto minmax(0, 1fr) auto; } .doors .mute { grid-column: 2 / -1; grid-row: 2; } .doors .acts { grid-column: 3; grid-row: 1; }
+    .devices { --cols: auto minmax(0, 1fr) auto; } .devices .kind { grid-column: 2 / -1; grid-row: 2; color: var(--mute); }
     .restricted { --cols: auto minmax(0, 1fr) auto; }
     .restricted .row { row-gap: 2px; }
     .restricted .kind { grid-column: 2; grid-row: 2; color: var(--mute); }
