@@ -236,6 +236,22 @@ func TestReplayIsDeterministic(t *testing.T) {
 	}
 }
 
+// The question to a human only claims machine speed when the stages really
+// followed each other within a minute; a slower chain is still escalated.
+func TestChainQuestionClaimsMachineSpeedOnlyWhenTrue(t *testing.T) {
+	v := &afp.Verdict{Envelope: afp.NewEnvelope(afp.TypeVerdict, afp.Source{Node: "gw", Tier: afp.TierFast}), TTL: "10m", Class: "chain.recon-access"}
+	for _, machine := range []bool{true, false} {
+		dec := &fast.Decision{Stages: []string{"recon", "access"}, ProvenStages: 1, MachineSpeed: machine}
+		e := escalation(v, dec, guard.Outcome{})
+		if e.Priority != "high" || !strings.Contains(e.Question, "automated intrusion tool") {
+			t.Fatalf("machine=%v: %+v", machine, e)
+		}
+		if got := strings.Contains(e.Question, "machine speed"); got != machine {
+			t.Errorf("machine=%v but question says: %s", machine, e.Question)
+		}
+	}
+}
+
 // A source that guesses passwords and then touches a decoy is an automated
 // intrusion chain: it is named as one and sent to a human as critical.
 func TestIntrusionChainIsEscalatedAsCritical(t *testing.T) {

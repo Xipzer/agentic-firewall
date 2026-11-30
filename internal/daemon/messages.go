@@ -95,7 +95,11 @@ func escalation(v *afp.Verdict, d *fast.Decision, out guard.Outcome) *afp.Escala
 		if d.Internal || d.ProvenStages >= 2 {
 			e.Priority, e.Target = "critical", afp.TierHuman
 		}
-		e.Question = fmt.Sprintf("This source went from %s in quick succession, the pattern of an automated intrusion tool working at machine speed. Did any attempt succeed, and is anything it reached compromised?", fast.StageWords(d.Stages, " to "))
+		pace := "within a few hours, the pattern of an automated intrusion tool or a person working through one"
+		if d.MachineSpeed {
+			pace = "in quick succession, each step within a minute of the last: the pattern of an automated intrusion tool or AI agent working at machine speed"
+		}
+		e.Question = fmt.Sprintf("This source went from %s %s. Did any attempt succeed, and is anything it reached compromised?", fast.StageWords(d.Stages, " to "), pace)
 	case d != nil && d.Internal:
 		e.Priority = "high"
 		e.Question = "A device inside your network is behaving like a scanner or attacker. afw is watching it but has not blocked it. Is it compromised, and should it be taken off the network?"

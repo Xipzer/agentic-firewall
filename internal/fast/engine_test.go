@@ -3,6 +3,7 @@ package fast
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -422,6 +423,44 @@ func TestKillChainIsLinkedAndEscalated(t *testing.T) {
 	}
 	if d.TTL < 40*time.Minute {
 		t.Fatalf("a proven chain is not a first offence: ttl %v", d.TTL)
+	}
+}
+
+// A chain whose next stage starts within a minute of the last is machine
+// speed (Unit 42: a tailored follow-up 21 s after a sweep). A person who
+// reads the scan and starts a password guesser minutes later is still a
+// chain, but not marked as machine speed.
+func TestMachineSpeedChainIsMarked(t *testing.T) {
+	run := func(gap time.Duration) Decision {
+		s := newSim()
+		src := "103.77.1.9"
+		for i := 0; i < 40; i++ {
+			s.ev(s.at(time.Duration(i)*50*time.Millisecond), KindNew, addrport(src, 40000), addrport("192.168.1.2", 1000+i))
+		}
+		for i := 0; i < 30; i++ {
+			at := s.at(gap + time.Duration(i)*time.Second)
+			sp := addrport(src, 50000+i)
+			s.ev(at, KindNew, sp, "192.168.1.2:22")
+			s.ev(at.Add(40*time.Millisecond), KindEstablished, sp, "192.168.1.2:22")
+			s.ev(at.Add(900*time.Millisecond), KindEnd, sp, "192.168.1.2:22")
+		}
+		s.advance(s.at(gap + 35*time.Second))
+		d, _ := s.last(src + "/32")
+		if len(d.Stages) != 2 {
+			t.Fatalf("gap %v: want a two-stage chain, got %v (%s)", gap, d.Stages, d.Class)
+		}
+		return d
+	}
+	fast := run(20 * time.Second)
+	if !fast.MachineSpeed || !strings.Contains(fast.Reason, "machine speed") {
+		t.Fatalf("a follow-up 20 s after the sweep is machine speed: %v %q", fast.MachineSpeed, fast.Reason)
+	}
+	slow := run(5 * time.Minute)
+	if slow.MachineSpeed || strings.Contains(slow.Reason, "machine speed") {
+		t.Fatalf("a follow-up 5 minutes later is not machine speed: %q", slow.Reason)
+	}
+	if !slow.Escalate || !fast.Escalate {
+		t.Fatal("both are chains and must be escalated")
 	}
 }
 

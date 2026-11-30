@@ -61,6 +61,9 @@ type Decision struct {
 	// when there are at least two (an intrusion chain).
 	Stages       []string
 	ProvenStages int
+	// MachineSpeed marks a chain whose every stage began within MachineGap
+	// of the one before: an agent or a script, not a person at a keyboard.
+	MachineSpeed bool
 	Reason       string
 	Evidence     []Event
 	Direction    Direction
@@ -125,6 +128,12 @@ type stageRec struct {
 // access in under three hours; a chain that takes longer is still caught by
 // the per-stage signals.
 const ChainWindow = 3 * time.Hour
+
+// MachineGap is the longest pause between the start of one stage and the
+// start of the next that still counts as machine speed. Agent-run intrusions
+// follow a sweep with a tailored probe in about 21 s (Unit 42, Nov 2026); a
+// person reading scan output takes minutes.
+const MachineGap = time.Minute
 
 type activeAction struct {
 	// action is what the guard admitted (see Settle); proposed is what the
@@ -719,7 +728,7 @@ func stageOf(sig afp.Signal, internal bool) string {
 // chain updates the subject's stage history from its current signals and
 // returns the stages seen within ChainWindow, in the order they first
 // appeared, with how many are backed by proven evidence.
-func (s *subject) chain(sigs []afp.Signal, now time.Time) (stages []string, proven int, span time.Duration) {
+func (s *subject) chain(sigs []afp.Signal, now time.Time) (stages []string, proven int, span time.Duration, machine bool) {
 	for _, sig := range sigs {
 		st := stageOf(sig, s.internal)
 		if st == "" {
@@ -760,7 +769,11 @@ func (s *subject) chain(sigs []afp.Signal, now time.Time) (stages []string, prov
 		}
 		return stages[i] < stages[j]
 	})
-	return stages, proven, last.Sub(first)
+	machine = len(stages) >= 2
+	for i := 1; i < len(stages) && machine; i++ {
+		machine = s.stages[stages[i]].first.Sub(s.stages[stages[i-1]].first) <= MachineGap
+	}
+	return stages, proven, last.Sub(first), machine
 }
 
 // LocalFlagTTL is how long a subject stays "flagged by our own evidence"
@@ -1045,19 +1058,24 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 	}
 	var stages []string
 	provenStages := 0
+	machine := false
 	if !s.agg {
 		var span time.Duration
-		stages, provenStages, span = s.chain(sigs, now)
+		stages, provenStages, span, machine = s.chain(sigs, now)
 		if len(stages) >= 2 {
 			// Several stages from one source in a short time is the mark of an
 			// automated intrusion chain. It only counts as proven when at least
 			// two stages are proven, so forged traffic cannot be stitched onto
 			// a source's real behaviour to turn a throttle into a drop.
-			sigs = append(sigs, afp.Signal{Name: "kill_chain", Weight: 0.5, Spoofable: provenStages < 2,
-				Detail: fmt.Sprintf("went from %s within %s", StageWords(stages, " to "), words(span))})
+			// Machine speed only changes the wording, never the action.
+			detail := fmt.Sprintf("went from %s within %s", StageWords(stages, " to "), words(span))
+			if machine {
+				detail += ", each step starting within a minute of the last (machine speed)"
+			}
+			sigs = append(sigs, afp.Signal{Name: "kill_chain", Weight: 0.5, Spoofable: provenStages < 2, Detail: detail})
 			sort.SliceStable(sigs, func(i, j int) bool { return sigs[i].Weight > sigs[j].Weight })
 		} else {
-			stages = nil
+			stages, machine = nil, false
 		}
 	}
 	score, nonSpoof := combine(sigs, false), combine(sigs, true)
@@ -1127,7 +1145,7 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 	d := Decision{Subject: s.key, Action: act, Score: round(score), NonSpoofScore: round(nonSpoof), TTL: ttl,
 		Signals: sigs, Internal: s.internal, Aggregate: s.agg, SpoofLimited: spoofLimited, PeerDerived: peerDerived,
 		Offences: offences, Evidence: slices.Clone(s.evidence), Direction: s.dir, Incumbent: incumbent,
-		Stages: stages, ProvenStages: provenStages}
+		Stages: stages, ProvenStages: provenStages, MachineSpeed: machine}
 	d.Escalate = !s.benign && (spoofLimited || s.internal || s.agg || incumbent || len(stages) >= 2 || (act != afp.ActionObserve && score < 0.9))
 	d.Class = Classify(d)
 	d.Reason = reason(d)
@@ -1215,6 +1233,9 @@ func reason(d Decision) string {
 		parts = append(parts, s.Detail)
 	}
 	r := strings.Join(parts, "; ")
+	if d.MachineSpeed && !strings.Contains(r, "machine speed") {
+		r += " (an intrusion chain at machine speed)"
+	}
 	if d.SpoofLimited {
 		r += " (this evidence could be faked, so it was slowed rather than blocked)"
 	}
