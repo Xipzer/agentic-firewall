@@ -1,5 +1,9 @@
 # Third-party notices
 
+## Atkinson Hyperlegible Next and Mono
+
+The interface's two typefaces, by the Braille Institute, embedded as `internal/ui/static/fonts/atkinson-next.woff2` and `atkinson-mono.woff2` (Latin subset, unmodified). SIL Open Font License 1.1; the full text is in [`licenses/OFL-atkinson-hyperlegible.txt`](licenses/OFL-atkinson-hyperlegible.txt).
+
 ## Phosphor Icons
 
 The interface draws a small set of pictograms from Phosphor Icons (bold weight), embedded as path data in `internal/ui/static/icons.js`.

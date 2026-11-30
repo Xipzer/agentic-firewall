@@ -229,7 +229,19 @@ func TestInterfaceKeepsItsOwnLook(t *testing.T) {
 		"pill or soft-card rounding":             regexp.MustCompile(`border-radius:\s*(999|[1-9]\d)px`),
 		"a stock purple, indigo or blue accent":  regexp.MustCompile(`(?i)#(4f46e5|6366f1|7c3aed|8b5cf6|a78bfa|3b82f6|2563eb)`),
 	}
+	// Raw values live only in :root (see docs/design-language.md), so the
+	// type scale, faces and colours stay one set that every view shares.
+	raw := map[string]*regexp.Regexp{
+		"a raw colour instead of a token":   regexp.MustCompile(`(?i)#[0-9a-f]{3,8}\b|\b(rgb|rgba|hsl|hsla|oklch|oklab|lab|lch)\(`),
+		"a type size outside the scale":     regexp.MustCompile(`font-size:\s*[0-9.]+(px|rem|em|pt)|font:[^;]*\b[0-9.]+px`),
+		"a font named outside the tokens":   regexp.MustCompile(`font-family:\s*(?:[^v\s;]|v(?:[^a]|$))`),
+		"a font loaded from somewhere else": regexp.MustCompile(`url\(\s*['"]?(https?:)?//`),
+	}
+	inRoot := false
 	for i, line := range strings.Split(string(b), "\n") {
+		if strings.Contains(line, ":root {") && !strings.Contains(line, "}") {
+			inRoot = true
+		}
 		if strings.Contains(line, ".switch") {
 			continue // a switch is the one control that is meant to be round
 		}
@@ -237,6 +249,16 @@ func TestInterfaceKeepsItsOwnLook(t *testing.T) {
 			if re.MatchString(line) {
 				t.Errorf("app.css:%d has %s: %s", i+1, what, strings.TrimSpace(line))
 			}
+		}
+		if !inRoot && !strings.HasPrefix(strings.TrimSpace(line), "@font-face") {
+			for what, re := range raw {
+				if re.MatchString(line) {
+					t.Errorf("app.css:%d has %s: %s", i+1, what, strings.TrimSpace(line))
+				}
+			}
+		}
+		if inRoot && strings.TrimSpace(line) == "}" {
+			inRoot = false
 		}
 	}
 }

@@ -270,12 +270,11 @@ function viewNow() {
   if (!st.restricted.length) out.push(none('Nothing is restricted.'));
   else out.push(h('div', { class: 'rows restricted' }, st.restricted.map(r => {
     const [pct, left] = leftPct(r.since, r.until);
-    const row = h('div', { class: 'row timed is-' + r.action },
+    const fill = h('i'); fill.style.width = pct + '%';
+    return h('div', { class: 'row is-' + r.action },
       mark(r.action, would ? 'would' : ''), addr(r.subject), kind(r.class),
-      h('span', { class: 'left num mute' }, span(left) + ' left'),
+      h('span', { class: 'left num mute' }, h('div', { class: 'bar short', role: 'img', 'aria-label': Math.round(pct) + ' percent of its time left' }, fill), span(left) + ' left'),
       h('span', { class: 'undo acts' }, ro || would ? null : twoStep('unblock:' + r.subject, 'Unblock', 'Unblock 1 h', () => act({ action: 'unblock', subject: r.subject }, r.subject + ' unblocked for an hour.'), 'text')));
-    row.style.setProperty('--left', pct + '%');
-    return row;
   })));
   return out;
 }
@@ -395,11 +394,11 @@ function viewNetwork() {
 // The device part of the source panel: what afw holds against it and what
 // the owner can do about it.
 function deviceBlock(d, a, ro, enforcing) {
-  const out = [head('This device', d.critical ? 'marked critical' : ''), h('p', { class: 'pstate is-' + devTone(d) }, mark(devTone(d)),
+  const out = [h('p', { class: 'pstate is-' + devTone(d) }, mark(devTone(d)),
     h('b', { class: 'tone' }, d.state === 'untrusted' ? 'Not trusted' : d.state === 'watch' ? 'Acting oddly' : 'Trusted'),
-    h('span', {}, [d.name, d.mac ? 'hardware ' + d.mac : 'hardware address unknown', d.state !== 'trusted' ? 'since ' + when(d.since) : null].filter(Boolean).join(', ')))];
+    h('span', {}, d.state !== 'trusted' ? 'since ' + when(d.since) : ''))];
   if ((d.reasons || []).length) out.push(h('div', { class: 'rows history' }, d.reasons.map(r => h('div', { class: 'row is-' + (r.proven ? 'drop' : 'throttle') },
-    h('span', { class: 'num mute' }, when(r.ts)), mark(r.proven ? 'drop' : 'throttle'), h('span', {}, cap(r.detail), r.proven ? null : h('small', {}, 'could be faked'))))));
+    h('span', { class: 'num mute' }, when(r.ts)), mark(r.proven ? 'drop' : 'throttle'), h('span', {}, cap(r.detail), r.proven ? null : h('small', { class: 'flag' }, 'could be faked'))))));
   if (d.hold) out.push(h('p', { class: 'say' }, d.hold === 'quarantine' ? 'Quarantined: it cannot start any connection. You can still connect to it to clean it.'
     : 'Contained: it can only reach ' + (d.allowed || []).join(', ') + '.', enforcing ? '' : ' Not applied while blocking is off.'));
   if (ro) return out;
@@ -438,12 +437,12 @@ function viewCoverage() {
   const ranked = c.assets.filter(a => a.flows_last_hour || hit(a)).sort((x, y) => hit(y) - hit(x) || y.flows_last_hour - x.flows_last_hour);
   const assets = ranked.slice(0, S.allAssets ? 500 : 6), max = Math.max(1, ...ranked.map(a => a.flows_last_hour));
   return [
-    h('h1', { class: 'state is-' + (count('no') ? 'bad' : 'ok') }, h('span', { class: 'word' }, count('no') + ' gaps'), h('span', {}, 'in ' + all.length + ' attack types.')),
-    h('p', { class: 'lede' }, 'One square per attack type. A number is how often it has been seen here.'),
+    h('h1', { class: 'state is-' + (count('no') ? 'bad' : 'ok') }, mark(count('no') ? 'bad' : 'ok', 'big'), h('span', { class: 'word' }, plural(count('no'), 'gap', 'gaps')), h('span', {}, 'in ' + all.length + ' attack types.')),
+    h('p', { class: 'lede' }, 'One square per attack type. A number is how often it has been seen here; an outlined square has not been seen.'),
     h('div', { class: 'heat' }, fams.map(f => [h('div', { class: 'fam' }, cap(f.name)), h('div', { class: 'cells' }, f.rows.map(r =>
       h('button', { class: 'cell is-' + tone(r) + (r.seen ? ' seen' : ''), 'aria-pressed': String(S.cell === r.class), 'data-k': 'cell:' + r.class, title: className(r.class),
         'aria-label': className(r.class) + '. ' + WORD[tone(r)] + (r.seen ? ' Seen here ' + r.seen + ' times.' : ''), onclick: () => { S.cell = S.cell === r.class ? null : r.class; repaint(); } }, r.seen ? (r.seen > 99 ? '99+' : r.seen) : null)))])),
-    h('div', { class: 'key' }, h('span', { class: 'is-yes' }, mark('yes'), count('yes') + ' handled'), h('span', { class: 'is-partial' }, mark('partial'), count('partial') + ' partly'), h('span', { class: 'is-no' }, mark('no'), count('no') + ' gaps')),
+    h('div', { class: 'key' }, [['yes', 'handled'], ['partial', 'partly'], ['no', 'gaps']].map(([t, w]) => h('span', { class: 'is-' + t }, h('i', { class: 'cell swatch seen', 'aria-hidden': 'true' }), count(t) + ' ' + w))),
     h('div', { class: 'picked' }, pick ? [h('h3', { class: 'tone is-' + tone(pick) }, className(pick.class)), h('p', { class: 'mute' }, WORD[tone(pick)] + ' ' + (pick.seen ? 'Seen here ' + plural(pick.seen, 'time', 'times') + '.' : pick.see === 'no' ? 'afw could not tell if it happened here.' : 'Not seen here yet.'))]
       : h('p', { class: 'mute' }, 'Pick a square to see what it is.')),
 
@@ -513,6 +512,22 @@ function viewSystem() {
 }
 
 // ---- one source ------------------------------------------------------------
+// History reads newest first. A second look belongs to the decision before
+// it, and the same decision repeated is one line with a count, so a device
+// that afw keeps watching is not a page of identical rows.
+function historyRows(timeline) {
+  const out = [];
+  let asks = [];
+  for (const t of timeline) {
+    if (t.kind !== 'decision') { asks.push(t); continue; }
+    const last = out[out.length - 1], same = last && last.t.kind === 'decision' && last.t.action === t.action && shortName(last.t.class) === shortName(t.class) && last.t.ttl === t.ttl;
+    if (same) { last.n++; last.first = t.ts; last.asks = last.asks.concat(asks); }
+    else out.push({ t, n: 1, first: t.ts, asks });
+    asks = [];
+  }
+  if (asks.length) out.push({ t: asks[0], n: 1, first: asks[0].ts, asks });
+  return out;
+}
 function openSource(a, from) {
   opener = from ? from.getAttribute('data-k') : null;
   const r = route(); r.params.set('s', a);
@@ -531,22 +546,24 @@ async function showSource(a) {
   const st = S.st || {};
   paint(p, JSON.stringify([a, v, err, st.mode, st.read_only, S.armed, Math.floor(Date.now() / 30000)]), () => {
     const close = h('button', { id: 'close', 'data-k': 'close', 'aria-label': 'Close', onclick: closeSource }, '\u00d7');
-    if (err) return [h('div', { class: 'phead' }, h('h1', { id: 'panel-title' }, a), close), none(err)];
-    const r = v.restricted, l = v.latest, would = st.mode !== 'enforce', key = 'punblock:' + v.subject;
-    const held = !r && v.device && v.device.hold;
+    if (err) return [h('div', { class: 'phead' }, h('div', {}, h('h1', { id: 'panel-title', class: 'addr' }, a)), close), none(err)];
+    const r = v.restricted, l = v.latest, would = st.mode !== 'enforce', key = 'punblock:' + v.subject, dv = v.device;
+    const held = !r && dv && dv.hold;
     const tone = r ? r.action : held ? 'drop' : 'off';
-    const body = [h('div', { class: 'phead' }, h('h1', { id: 'panel-title' }, v.subject), close),
-      h('p', { class: 'pstate is-' + tone }, mark(tone, (r || held) && would ? 'would' : ''), r ? [h('b', { class: 'tone' }, actWord(r.action, st.mode)), h('span', {}, span(new Date(r.until) - Date.now()) + ' left')]
-        : held ? [h('b', { class: 'tone' }, HOLD[held]), h('span', {}, 'by you, since ' + when(v.device.hold_since))] : h('span', {}, 'Not restricted'))];
+    // A device is named by what it is; its address is the detail.
+    const sub = dv ? [dv.name ? v.subject : null, dv.mac ? 'hardware ' + dv.mac : 'hardware address unknown'].filter(Boolean).join(', ') : '';
+    const body = [h('div', { class: 'phead' }, h('div', {}, h('h1', { id: 'panel-title', class: dv && dv.name ? '' : 'addr' }, dv && dv.name ? dv.name : v.subject), sub ? h('small', { class: 'addr' }, sub) : null), close)];
+    if (r || held || !dv) body.push(h('p', { class: 'pstate is-' + tone }, mark(tone, (r || held) && would ? 'would' : ''), r ? [h('b', { class: 'tone' }, actWord(r.action, st.mode)), h('span', {}, span(new Date(r.until) - Date.now()) + ' left')]
+      : held ? [h('b', { class: 'tone' }, HOLD[held]), h('span', {}, 'by you, since ' + when(dv.hold_since))] : h('span', {}, 'Not restricted')));
     if (r) { const fill = h('i'); fill.style.width = leftPct(l && l.ts, r.until)[0] + '%'; body.push(h('div', { class: 'bar is-' + r.action }, fill)); }
-    const facts = [v.protected && 'Never blocked', v.known_user && 'Regular user', v.inside && 'Inside your network'].filter(Boolean);
+    const facts = [v.protected && 'Never blocked', v.known_user && 'Regular user', v.inside && 'Inside your network', dv && dv.critical && 'Marked critical'].filter(Boolean);
     if (facts.length) body.push(h('p', { class: 'facts' }, facts.map(t => h('span', { class: 'is-ok' }, mark('ok'), t))));
+    if (dv) body.push(deviceBlock(dv, a, st.read_only, !would));
     if (r && st.mode && !st.read_only && !would) body.push(h('p', { class: 'acts facts' }, S.armed !== key
       ? h('button', { 'data-k': key, onclick: () => { S.armed = key; showSource(a); } }, 'Unblock')
       : [h('button', { class: 'go', 'data-k': key, onclick: async () => { await act({ action: 'unblock', subject: v.subject }, v.subject + ' unblocked for an hour.'); showSource(a); } }, 'Unblock for 1 hour'),
         h('button', { class: 'text', 'data-k': key + ':no', onclick: () => { S.armed = null; showSource(a); } }, 'Cancel')]));
-    if (v.device) body.push(deviceBlock(v.device, a, st.read_only, !would));
-    if (!v.known && !r && !v.device) body.push(none('afw has no record of this address.'));
+    if (!v.known && !r && !dv) body.push(none('afw has no record of this address.'));
 
     let story = [];
     const chain = l && (l.class || '').match(/chain\.(.+?)(\.distributed)?$/);
@@ -555,20 +572,23 @@ async function showSource(a) {
       const name = shortName(t.class);
       if (!story.length || story[story.length - 1].name !== name) story.push({ name, ic: classIcon(t.class) });
     }
-    if (story.length) body.push(head('What happened'), pathOf(story.slice(-4).concat(l ? [{ name: actWord(l.action, st.mode), tone: l.action }] : [])));
+    if (story.length > 1 || (story.length && l)) body.push(head('What happened'), pathOf(story.slice(-4).concat(l ? [{ name: actWord(l.action, st.mode), tone: l.action }] : [])));
 
     if (l && (l.signals || []).length) {
       const at = (l.summary || '').indexOf(l.reason), extra = at >= 0 ? l.summary.slice(at + l.reason.length).replace(/^\./, '').trim() : '';
       body.push(head('Evidence', 'bar = how much it counted'), h('div', { class: 'rows proof' }, l.signals.map(g => {
         const fill = h('i'); fill.style.width = Math.round(100 * Math.min(1, g.weight)) + '%';
-        return h('div', { class: 'row is-' + (g.spoofable ? 'throttle' : 'drop') }, h('span', {}, cap(g.detail || g.name), g.spoofable ? h('small', {}, 'could be faked') : null),
+        return h('div', { class: 'row is-' + (g.spoofable ? 'throttle' : 'drop') }, h('span', {}, cap(g.detail || g.name), g.spoofable ? h('small', { class: 'flag' }, 'could be faked') : null),
           h('div', { class: 'bar' + (g.spoofable ? ' faked' : ''), role: 'img', 'aria-label': Math.round(g.weight * 100) + ' percent' }, fill));
       })), extra ? h('p', { class: 'lede' }, extra) : null);
     }
-    if (v.timeline.length) body.push(head('History'), h('div', { class: 'rows history' }, v.timeline.map(t => h('div', { class: 'row is-' + (t.kind === 'decision' ? t.action : 'off') },
-      h('span', { class: 'num mute' }, clock(new Date(t.ts))), mark(t.kind === 'decision' ? t.action : 'off'),
-      t.kind === 'decision' ? h('span', {}, h('b', {}, actWord(t.action, st.mode) + (t.action !== 'allow' && t.action !== 'observe' && t.ttl ? ' for ' + ttlWords(t.ttl) : '')), h('span', { class: 'mute' }, ' ' + (t.class ? shortName(t.class) : cap(t.text))))
-        : more('q:' + t.ts, 'afw asked for a second look', h('p', {}, tidy(t.text)))))));
+    if (v.timeline.length) body.push(head('History'), h('div', { class: 'rows history' }, historyRows(v.timeline).map(e => {
+      const t = e.t, dec = t.kind === 'decision', asked = e.asks.length ? more('q:' + e.asks[0].ts, e.asks.length > 1 ? 'afw asked for a second look ' + e.asks.length + ' times' : 'afw asked for a second look', h('p', {}, tidy(e.asks[0].text))) : null;
+      return h('div', { class: 'row is-' + (dec ? t.action : 'off') },
+        h('span', { class: 'num mute' }, clock(new Date(t.ts))), mark(dec ? t.action : 'off'),
+        dec ? h('span', {}, h('b', {}, actWord(t.action, st.mode) + (t.action !== 'allow' && t.action !== 'observe' && t.ttl ? ' for ' + ttlWords(t.ttl) : '')), h('span', { class: 'mute' }, ' ' + (t.class ? shortName(t.class) : cap(t.text))),
+          e.n > 1 ? h('span', { class: 'mute' }, ', ' + e.n + ' times since ' + clock(new Date(e.first))) : null, asked) : asked);
+    })));
     if (v.known) body.push(h('p', { class: 'foot' }, 'First seen ' + when(v.first) + ', last seen ' + when(v.last) + '.'));
     return body;
   });
