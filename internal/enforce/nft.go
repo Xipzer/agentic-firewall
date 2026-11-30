@@ -308,9 +308,13 @@ func (n *NFT) plan(entries []Entry, now time.Time) (string, func()) {
 		return m
 	}
 	for _, e := range entries {
-		if e.Action != afp.ActionDrop && e.Action != afp.ActionThrottle {
-			continue
+		if p := e.Prefix; p.Addr().Is4In6() && p.Bits() >= 96 {
+			e.Prefix = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
 		}
+		if e.Action != afp.ActionDrop && e.Action != afp.ActionThrottle || !e.Prefix.IsValid() || e.Prefix.Addr().Is4In6() {
+			continue // one entry nft cannot read would fail the whole batch
+		}
+		e.Prefix = e.Prefix.Masked()
 		set := setFor(e.Action, e.Prefix)
 		m := view(set)
 		until := now.Add(e.TTL)

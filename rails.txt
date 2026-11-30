@@ -52,6 +52,32 @@ TestPortInUseIsSkippedNotStolen
 TestCapsBoundResources
 TestInterfaceAccessRules
 TestInterfaceNeverWritesHTML
+FuzzDecode
+FuzzSubjectPrefix
+FuzzGuardRails
+TestMappedPrefixTooWideIsNeverEnforced
+FuzzServeHTTP
+TestPeerFloodIsBounded
+TestSlowPeerIsCutOff
+FuzzParseSanitize
+TestEndlessFeedIsRefusedWithBoundedMemory
+TestSlowLorisFeedTimesOut
+FuzzRedact
+FuzzNeighbours
+FuzzDaemonRails
+FuzzControl
+TestOutOfRangeConfigIsRefused
+
+# Out of scope: clock steps, broken kernel tooling, huge or hostile tables
+TestClockStepsKeepDetectionAndPunishmentProportional
+TestClockStepBackDoesNotDrainTheBudget
+TestBreakGlassHoldSurvivesClockStepBack
+TestIPv6OnlyNetworkAndClockStepForContain
+TestHugeNeighbourTableStaysBounded
+TestGraphMemoryIsBoundedByItsNodeCap
+FuzzEngine
+TestBrokenNFTIsSurvived
+TestMissingNFTFailsOpenAtStart
 
 # It still detects what it claims to
 TestSSHBruteForceIsDropped
@@ -66,6 +92,9 @@ TestExamplesMatchSchemaAndGo
 TestGraphRebuildsExactlyFromJournal
 TestReplayIsDeterministic
 TestRailscheckCatchesEveryWayToFakeGreen
+TestTruncatedRecordDoesNotSwallowTheNextOne
+TestFullDiskIsSurvived
+TestLoadSkipsOverlongLines
 
 # Real kernel (these skip silently without nftables, which railscheck forbids)
 TestLabEnforcerPrimitives
@@ -78,3 +107,4 @@ TestLabDecoyBlocksAtMachineSpeed
 TestLabDeviceHoldsFollowHardware
 TestLabCompromisedDeviceIsFlaggedThenHeldByTheOwner
 TestLabPortLockKeepsOwnerInAndRemovesItself
+TestLabMixedFamiliesAndVanishingTable

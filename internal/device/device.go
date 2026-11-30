@@ -161,21 +161,38 @@ func (r *Registry) add(id, mac string, now time.Time) *Device {
 	return d
 }
 
-// evict forgets the longest-silent device, preferring ones nothing is known
-// against. A device on hold is never forgotten.
+// evict forgets the longest-silent devices, preferring ones nothing is known
+// against. A device on hold is never forgotten. It frees a sixteenth of the
+// register at once: one at a time costs a full scan per new device, which a
+// flood of new (or forged) inside addresses would turn into a stall.
 func (r *Registry) evict() {
-	rank := map[State]int{Trusted: 0, Watch: 1, Untrusted: 2}
-	var old *Device
-	for _, d := range r.devs {
-		if d.Hold != HoldNone {
-			continue
+	rank := func(s State) int {
+		switch s {
+		case Watch:
+			return 1
+		case Untrusted:
+			return 2
 		}
-		if old == nil || rank[d.State] < rank[old.State] || d.State == old.State && d.Last.Before(old.Last) {
-			old = d
+		return 0
+	}
+	var cands []*Device
+	for _, d := range r.devs {
+		if d.Hold == HoldNone {
+			cands = append(cands, d)
 		}
 	}
-	if old != nil {
-		r.remove(old)
+	sort.Slice(cands, func(i, j int) bool {
+		a, b := cands[i], cands[j]
+		if ra, rb := rank(a.State), rank(b.State); ra != rb {
+			return ra < rb
+		}
+		if !a.Last.Equal(b.Last) {
+			return a.Last.Before(b.Last)
+		}
+		return a.ID < b.ID
+	})
+	for _, d := range cands[:min(len(cands), max(1, len(r.devs)/16))] {
+		r.remove(d)
 	}
 }
 
@@ -335,6 +352,11 @@ func (r *Registry) Peer(src, dst netip.Addr, now time.Time) {
 			delete(d.Peers, oldest)
 		}
 		p = &Peer{First: now}
+		if !d.FirstFlag.IsZero() && now.Before(d.FirstFlag) {
+			// The clock was stepped back. A destination first used after the
+			// flag must never count as one the device already used before it.
+			p.First = d.FirstFlag
+		}
 		d.Peers[dst] = p
 	}
 	p.Last = now

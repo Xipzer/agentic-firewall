@@ -23,6 +23,8 @@ type Journal struct {
 	size    int64
 	out     io.Writer // when set (tests, stdout), rotation is off
 	Dropped uint64
+	// broken is set when a write may have left a partial line in the file
+	broken bool
 	// rate cap: at most burst lines per second, beyond that lines are counted and dropped
 	burst  int
 	second int64
@@ -49,8 +51,24 @@ func (j *Journal) open() error {
 	if err != nil {
 		return err
 	}
-	st, _ := f.Stat()
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return err
+	}
 	j.f, j.w, j.size = f, bufio.NewWriterSize(f, 64<<10), st.Size()
+	// A crash can cut the last record short. Start on a fresh line, or the
+	// first record written now would be glued to it and lost as well.
+	j.broken = false
+	if j.size > 0 {
+		last := make([]byte, 1)
+		if r, err := os.Open(j.path); err == nil {
+			if _, err := r.ReadAt(last, j.size-1); err == nil && last[0] != '\n' {
+				j.broken = true
+			}
+			r.Close()
+		}
+	}
 	return nil
 }
 
@@ -95,18 +113,33 @@ func (j *Journal) Write(msg any) {
 			return
 		}
 	}
+	if j.broken {
+		b = append([]byte{'\n'}, b...)
+	}
 	n, err := j.w.Write(b)
 	j.size += int64(n)
 	if err != nil {
-		j.Dropped++
+		j.fail()
+		return
 	}
+	j.broken = false
+}
+
+// fail recovers from a failed write (a full or read-only disk). bufio keeps
+// the first error forever, so without a reset one full-disk moment would
+// silence the journal until restart. What was buffered is lost and counted,
+// and the next record starts on a fresh line.
+func (j *Journal) fail() {
+	j.Dropped++
+	j.w.Reset(j.f)
+	j.broken = true
 }
 
 func (j *Journal) Flush() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.w != nil {
-		_ = j.w.Flush()
+	if j.w != nil && j.w.Flush() != nil {
+		j.fail()
 	}
 }
 

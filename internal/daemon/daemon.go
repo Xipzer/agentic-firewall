@@ -3,7 +3,6 @@
 package daemon
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +31,7 @@ import (
 	"github.com/Xipzer/agentic-firewall/internal/guard"
 	"github.com/Xipzer/agentic-firewall/internal/incident"
 	"github.com/Xipzer/agentic-firewall/internal/journal"
+	"github.com/Xipzer/agentic-firewall/internal/lines"
 	"github.com/Xipzer/agentic-firewall/internal/netx"
 	"github.com/Xipzer/agentic-firewall/internal/posture"
 	"github.com/Xipzer/agentic-firewall/internal/reputation"
@@ -157,14 +157,12 @@ func (d *Daemon) Init() error {
 			break
 		}
 		if fh, err := os.Open(f); err == nil {
-			sc := bufio.NewScanner(fh)
-			sc.Buffer(make([]byte, 64<<10), 1<<20)
-			for sc.Scan() {
-				if m := graph.Decode(sc.Bytes()); m != nil {
+			_, _ = lines.Each(fh, func(b []byte) {
+				if m := graph.Decode(b); m != nil {
 					d.index(m)
 					n++
 				}
-			}
+			})
 			fh.Close()
 		}
 	}
@@ -241,7 +239,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if d.Bus != nil {
 		start(func() { d.Bus.Run(ctx) })
 		if d.Cfg.Crosstalk.Listen != "" {
-			srv := &http.Server{Addr: d.Cfg.Crosstalk.Listen, Handler: d.Bus, ReadHeaderTimeout: 5 * time.Second}
+			srv := d.Bus.Server(d.Cfg.Crosstalk.Listen)
 			start(func() {
 				if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					d.Log.Error("crosstalk listener", "err", err)

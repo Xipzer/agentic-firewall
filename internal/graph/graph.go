@@ -11,7 +11,6 @@
 package graph
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"net/netip"
@@ -20,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Xipzer/agentic-firewall/internal/afp"
+	"github.com/Xipzer/agentic-firewall/internal/lines"
 	"github.com/Xipzer/agentic-firewall/internal/netx"
 )
 
@@ -273,11 +273,19 @@ func (g *Graph) evict() {
 }
 
 func (g *Graph) remove(id string) {
+	// Edges can point at ids that never became nodes (observations that were
+	// not journaled), so empty edge sets are dropped or they would pile up.
 	for e := range g.out[id] {
 		delete(g.in[e.other], edgeKey{id, e.typ})
+		if len(g.in[e.other]) == 0 {
+			delete(g.in, e.other)
+		}
 	}
 	for e := range g.in[id] {
 		delete(g.out[e.other], edgeKey{id, e.typ})
+		if len(g.out[e.other]) == 0 {
+			delete(g.out, e.other)
+		}
 	}
 	delete(g.out, id)
 	delete(g.in, id)
@@ -313,15 +321,13 @@ func Decode(line []byte) any {
 
 // Load replays a journal into the graph and returns how many messages it indexed.
 func (g *Graph) Load(r io.Reader) int {
-	s := bufio.NewScanner(r)
-	s.Buffer(make([]byte, 64<<10), 1<<20)
 	n := 0
-	for s.Scan() {
-		if m := Decode(s.Bytes()); m != nil {
+	_, _ = lines.Each(r, func(b []byte) {
+		if m := Decode(b); m != nil {
 			g.Ingest(m)
 			n++
 		}
-	}
+	})
 	return n
 }
 

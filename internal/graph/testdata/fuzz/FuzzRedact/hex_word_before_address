@@ -1,0 +1,4 @@
+go test fuzz v1
+string("id:")
+byte('\x01')
+string("")

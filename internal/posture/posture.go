@@ -84,6 +84,15 @@ func (c *Controller) Manual(on bool, now time.Time) {
 // Update folds in the latest pressure reading. It returns true when the level changed.
 func (c *Controller) Update(p fast.Pressure, denied uint64, now time.Time) bool {
 	dt := now.Sub(c.lastUpdate)
+	if !c.lastUpdate.IsZero() && dt < 0 {
+		// The wall clock was stepped back. Keep the time each hold has left,
+		// or break-glass would stay on for the whole size of the step.
+		for _, t := range []*time.Time{&c.until, &c.manualUntil, &c.quietSince} {
+			if !t.IsZero() {
+				*t = t.Add(dt)
+			}
+		}
+	}
 	if c.lastUpdate.IsZero() || dt < 0 || dt > time.Minute {
 		dt = time.Second
 	}

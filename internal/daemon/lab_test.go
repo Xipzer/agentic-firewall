@@ -867,3 +867,57 @@ func TestLabPortLockKeepsOwnerInAndRemovesItself(t *testing.T) {
 		t.Fatalf("a lock on trial outlived its trial: %v", err)
 	}
 }
+
+// Mixed address families, mapped, unmasked and invalid entries in one batch
+// load into the real kernel; and if the table vanishes under afw, it reports
+// the failure and recovers on the next setup instead of crashing.
+func TestLabMixedFamiliesAndVanishingTable(t *testing.T) {
+	nft := labSetup(t)
+	n := enforce.NewNFT(nft, "afw", 7, 1000, "5/second")
+	ctx := context.Background()
+	prot := []netip.Prefix{netip.MustParsePrefix("::ffff:" + protected + "/128"), netip.MustParsePrefix("2606:4700:4700::1111/128")}
+	if err := n.Setup(ctx, prot, false); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Teardown(ctx)
+	if s := nftList(t, nft, "protect4"); !strings.Contains(s, protected) {
+		t.Fatalf("a mapped protected address did not land in the IPv4 set:\n%s", s)
+	}
+	batch := []enforce.Entry{
+		{Prefix: netip.MustParsePrefix(scanner + "/32"), Action: afp.ActionDrop, TTL: time.Hour},
+		{Prefix: netip.MustParsePrefix("2a01:4f8::/64"), Action: afp.ActionDrop, TTL: time.Hour},
+		{Prefix: netip.MustParsePrefix("::ffff:" + bruteSrc + "/128"), Action: afp.ActionDrop, TTL: time.Hour},
+		{Prefix: netip.MustParsePrefix("5.6.7.8/16"), Action: afp.ActionThrottle, TTL: time.Hour},
+		{Prefix: netip.Prefix{}, Action: afp.ActionDrop, TTL: time.Hour},
+	}
+	if err := n.Apply(ctx, batch); err != nil {
+		t.Fatalf("one odd entry failed the whole batch: %v", err)
+	}
+	if s := nftList(t, nft, "drop4"); !strings.Contains(s, scanner) || !strings.Contains(s, bruteSrc) {
+		t.Fatalf("drop4:\n%s", s)
+	}
+	if s := nftList(t, nft, "drop6"); !strings.Contains(s, "2a01:4f8::/64") {
+		t.Fatalf("drop6:\n%s", s)
+	}
+	if s := nftList(t, nft, "thr4"); !strings.Contains(s, "5.6.0.0/16") {
+		t.Fatalf("thr4:\n%s", s)
+	}
+	if err := n.ReplaceReputation(ctx, enforce.Reputation{DropIn: []netip.Prefix{netip.MustParsePrefix("::ffff:198.18.0.0/120"), netip.MustParsePrefix("2a06:1280::/29"), netip.MustParsePrefix("198.18.1.0/24")}}); err != nil {
+		t.Fatalf("mixed reputation load: %v", err)
+	}
+	if s := nftList(t, nft, "repin4"); !strings.Contains(s, "198.18.0.0/24") {
+		t.Fatalf("repin4:\n%s", s)
+	}
+	if out, err := exec.Command(nft, "delete", "table", "inet", "afw").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	if err := n.Apply(ctx, []enforce.Entry{{Prefix: netip.MustParsePrefix("45.9.21.1/32"), Action: afp.ActionDrop, TTL: time.Hour}}); err == nil {
+		t.Fatal("applying into a deleted table reported success")
+	}
+	if _, err := n.Stats(ctx); err == nil {
+		t.Fatal("stats of a deleted table reported success")
+	}
+	if err := n.Setup(ctx, prot, false); err != nil {
+		t.Fatalf("setup after the table vanished: %v", err)
+	}
+}

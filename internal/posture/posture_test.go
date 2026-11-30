@@ -104,3 +104,18 @@ func TestAutoOffStillHonoursManual(t *testing.T) {
 		t.Fatal("manual off ignored")
 	}
 }
+
+// A clock stepped back a day must not hold break-glass on for that day.
+func TestBreakGlassHoldSurvivesClockStepBack(t *testing.T) {
+	c := New(DefaultConfig())
+	at := run(c, 0, 600, calm(), 0)
+	at = run(c, at, 5, fast.Pressure{NewPerSec: 800, Attempts: 40000, FailRatio: 0.9}, 0)
+	if c.Level() != BreakGlass {
+		t.Fatalf("flood did not break glass: %s", c.Level())
+	}
+	at -= 24 * time.Hour
+	run(c, at, 12*60+180, calm(), 0) // hold (10m), step down, cool down, all of it calm
+	if c.Level() != Normal {
+		t.Fatalf("still %s 15 minutes after the flood ended: the step back kept the hold alive", c.Level())
+	}
+}

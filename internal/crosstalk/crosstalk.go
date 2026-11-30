@@ -31,6 +31,19 @@ import (
 
 const Path = "/afp/0.1/verdict"
 
+// Bounds on one peer message. A verdict this node writes is about 1-2 KB;
+// these keep a compromised peer from filling the replay cache, the journal
+// and the evidence graph with a few huge messages.
+const (
+	maxBody = 16 << 10
+	maxID   = 128
+	maxRefs = 32
+)
+
+// ReadTimeout bounds how long one peer request may take to arrive, so slow
+// senders cannot hold connections open.
+var ReadTimeout = 10 * time.Second
+
 type Received struct {
 	Verdict *afp.Verdict
 	Peer    config.Peer
@@ -105,9 +118,13 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.reject(w, http.StatusForbidden, "unknown peer")
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBody+1))
 	if err != nil {
 		b.reject(w, http.StatusBadRequest, "read")
+		return
+	}
+	if len(body) > maxBody {
+		b.reject(w, http.StatusRequestEntityTooLarge, "too large")
 		return
 	}
 	if !hmac.Equal([]byte(r.Header.Get("X-AFP-Signature")), []byte(Sign(b.key, node, body))) {
@@ -115,7 +132,7 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	v := &afp.Verdict{}
-	if err := json.Unmarshal(body, v); err != nil || v.Validate() != nil {
+	if err := json.Unmarshal(body, v); err != nil || v.Validate() != nil || len(v.ID) > maxID || len(v.Refs) > maxRefs {
 		b.reject(w, http.StatusBadRequest, "invalid verdict")
 		return
 	}
@@ -170,6 +187,12 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.mu.Unlock()
 		http.Error(w, "busy", http.StatusServiceUnavailable)
 	}
+}
+
+// Server is the HTTP server for the crosstalk listener, with every timeout set.
+func (b *Bus) Server(addr string) *http.Server {
+	return &http.Server{Addr: addr, Handler: b, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: ReadTimeout,
+		WriteTimeout: ReadTimeout, IdleTimeout: time.Minute, MaxHeaderBytes: 8 << 10}
 }
 
 func clockSane(t time.Time) bool { return t.Year() >= 2025 }

@@ -153,10 +153,41 @@ type Engine struct {
 	sens                    map[uint16]bool
 	svc                     map[uint16]bool
 	Stats                   Stats
+	// clock is the latest time seen and off is added to every time given to
+	// the engine, so its own time never runs backwards (see at).
+	clock time.Time
+	off   time.Duration
 }
 
 type Stats struct {
-	Events, Evicted, FlowsDropped, Decisions uint64
+	Events, Evicted, FlowsDropped, Decisions, ClockSteps uint64
+}
+
+// clockStep is how far time may go backwards before it counts as the wall
+// clock being stepped (NTP on a Pi without a battery clock, a VM restored)
+// rather than events arriving a little late.
+const clockStep = time.Minute
+
+// at maps a wall-clock time onto the engine's own time. Windows, deadlines
+// and remembered actions are all wall-clock times, so a clock stepped back
+// would freeze them: counters would ignore new events, the handshake sweep
+// would stall, and a source blocked an hour ago would look blocked for the
+// whole step while the kernel has long released it. Instead the engine
+// carries on from where it was and keeps measuring durations correctly.
+func (e *Engine) at(t time.Time) time.Time {
+	if t.IsZero() {
+		return e.clock
+	}
+	t = t.Add(e.off)
+	if !e.clock.IsZero() && t.Before(e.clock.Add(-clockStep)) {
+		e.off += e.clock.Sub(t)
+		t = e.clock
+		e.Stats.ClockSteps++
+	}
+	if t.After(e.clock) {
+		e.clock = t
+	}
+	return t
 }
 
 const failWindow = 60 * time.Second
@@ -228,6 +259,7 @@ func (e *Engine) get(key netip.Prefix, agg, internal bool, now time.Time) *subje
 // Ingest folds one sensor event into the per-subject state.
 func (e *Engine) Ingest(ev Event) {
 	e.Stats.Events++
+	ev.Time = e.at(ev.Time)
 	src, dst := ev.Src.Addr().Unmap(), ev.Dst.Addr().Unmap()
 	if !src.IsValid() || !dst.IsValid() {
 		return
@@ -460,7 +492,9 @@ func (e *Engine) evictTrust() {
 
 // Incumbent reports whether a subject has earned trust: 3+ long sessions on
 // 2+ days, the last one within 30 days.
-func (e *Engine) Incumbent(k netip.Prefix, now time.Time) bool {
+func (e *Engine) Incumbent(k netip.Prefix, now time.Time) bool { return e.incumbent(k, e.at(now)) }
+
+func (e *Engine) incumbent(k netip.Prefix, now time.Time) bool {
 	r, ok := e.trust[k]
 	return ok && r.Sessions >= 3 && r.Days >= 2 && now.Sub(r.LastSeen) < 30*24*time.Hour
 }
@@ -489,6 +523,7 @@ func (e *Engine) LoadTrust(m map[string]TrustRecord) {
 // Nothing legitimate connects there, and a completed handshake cannot be
 // forged by an off-path attacker, so one touch is strong, proven evidence.
 func (e *Engine) AddCanary(src, dst netip.AddrPort, now time.Time) {
+	now = e.at(now)
 	a, d := src.Addr().Unmap(), dst.Addr().Unmap()
 	if !a.IsValid() || netx.Contains(e.p.Local, a) {
 		return
@@ -614,7 +649,7 @@ const LocalFlagTTL = time.Hour
 // adviser's) has found this subject suspicious recently. Advisers may only
 // speak about flagged subjects, so they cannot point afw at a victim.
 func (e *Engine) Flagged(subj netip.Prefix, now time.Time) bool {
-	return now.Before(e.localFlag[subj])
+	return e.at(now).Before(e.localFlag[subj])
 }
 
 // DropPeer removes one peer's or adviser's evidence about a subject.
@@ -627,6 +662,10 @@ func (e *Engine) DropPeer(subj netip.Prefix, node string) {
 
 // AddPeer records evidence about a subject reported by another node.
 func (e *Engine) AddPeer(subj netip.Prefix, node string, weight float64, spoofable bool, ttl time.Duration, reason string, now time.Time) {
+	now = e.at(now)
+	if !subj.IsValid() || netx.Overlaps(subj, e.p.Local) {
+		return // this machine is never a subject, whoever names it
+	}
 	internal := netx.Contains(e.p.Internal, subj.Addr())
 	s := e.get(subj, !netx.IsHost(subj), internal, now)
 	if s.peers == nil {
@@ -641,6 +680,7 @@ func (e *Engine) AddPeer(subj netip.Prefix, node string, weight float64, spoofab
 // being re-blocked on the next tick from the same evidence. With peerOnly it
 // only lifts actions that peer evidence produced.
 func (e *Engine) Release(subj netip.Prefix, peerOnly bool, grace time.Duration, now time.Time) bool {
+	now = e.at(now)
 	act, ok := e.active[subj]
 	if peerOnly && (!ok || !act.peer) {
 		return false
@@ -665,6 +705,7 @@ func (s *subject) remember(ev Event) {
 
 // Tick sweeps unfinished handshakes and evaluates every subject that changed.
 func (e *Engine) Tick(now time.Time) []Decision {
+	now = e.at(now)
 	e.sweep(now)
 	keys := make([]netip.Prefix, 0, len(e.dirty))
 	for k := range e.dirty {
@@ -874,7 +915,7 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 	}
 	score, nonSpoof := combine(sigs, false), combine(sigs, true)
 	act, spoofLimited := e.actionFor(score, nonSpoof)
-	incumbent := !s.agg && !s.internal && e.Incumbent(s.key, now)
+	incumbent := !s.agg && !s.internal && e.incumbent(s.key, now)
 	if incumbent {
 		// A source with a proven history of real sessions is judged on proven
 		// evidence only. Spoofed packets carrying its address can at most get
@@ -1043,12 +1084,13 @@ type Pressure struct {
 }
 
 func (e *Engine) Pressure(now time.Time) Pressure {
+	now = e.at(now)
 	p := Pressure{NewPerSec: float64(e.gNew.sum(now)) / e.p.H.Window.D().Seconds(), Attempts: e.gAttempts.sum(now)}
 	if p.Attempts > 0 {
 		p.FailRatio = math.Min(1, float64(e.gFails.sum(now))/float64(p.Attempts))
 	}
 	for k := range e.trust {
-		if e.Incumbent(k, now) {
+		if e.incumbent(k, now) {
 			p.Incumbents++
 		}
 	}
@@ -1066,9 +1108,10 @@ func (e *Engine) SetSensitivity(f float64) {
 
 // Trusted lists incumbents, for the kernel's priority lane.
 func (e *Engine) Trusted(now time.Time) []netip.Prefix {
+	now = e.at(now)
 	var out []netip.Prefix
 	for k := range e.trust {
-		if e.Incumbent(k, now) {
+		if e.incumbent(k, now) {
 			out = append(out, k)
 		}
 	}
@@ -1086,10 +1129,11 @@ type ActiveInfo struct {
 
 // ActiveList returns every live throttle or drop, soonest to lapse last.
 func (e *Engine) ActiveList(now time.Time) []ActiveInfo {
+	now = e.at(now)
 	var out []ActiveInfo
 	for k, a := range e.active {
 		if now.Before(a.until) && a.action.Severity() >= afp.ActionThrottle.Severity() {
-			out = append(out, ActiveInfo{Subject: k, Action: a.action, Until: a.until, Advised: a.peer, Unproven: a.spoof})
+			out = append(out, ActiveInfo{Subject: k, Action: a.action, Until: a.until.Add(-e.off), Advised: a.peer, Unproven: a.spoof})
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -1106,6 +1150,7 @@ func (e *Engine) ActiveList(now time.Time) []ActiveInfo {
 
 // WatchingCount is how many subjects are flagged for watching and nothing more.
 func (e *Engine) WatchingCount(now time.Time) int {
+	now = e.at(now)
 	n := 0
 	for _, a := range e.active {
 		if now.Before(a.until) && a.action == afp.ActionObserve {

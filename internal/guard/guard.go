@@ -31,6 +31,7 @@ type Guard struct {
 	tokens [2]float64 // per budget class: proven, spoofable
 	refill time.Time
 	active map[netip.Prefix]activeEntry
+	last   time.Time
 	// Exhausted counts verdicts refused by the action budget.
 	Exhausted uint64
 	factor    float64
@@ -127,6 +128,19 @@ var capabilities = map[afp.Tier]map[afp.Action]bool{
 func (g *Guard) Check(v *afp.Verdict, now time.Time) Outcome {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if !g.last.IsZero() && now.Before(g.last) {
+		// The wall clock was stepped back. Keep what each action has left, so
+		// lapsed actions do not hold slots for the size of the step.
+		step := now.Sub(g.last)
+		for k, a := range g.active {
+			a.until = a.until.Add(step)
+			g.active[k] = a
+		}
+		g.refill = g.refill.Add(step)
+	}
+	if now.After(g.last) {
+		g.last = now
+	}
 	out := Outcome{Verdict: v}
 	note := func(f string, a ...any) { out.Notes = append(out.Notes, fmt.Sprintf(f, a...)) }
 	downgrade := func(to afp.Action, why string) {
@@ -204,7 +218,9 @@ func (g *Guard) Check(v *afp.Verdict, now time.Time) Outcome {
 	}
 	_, already := g.active[p]
 	if !human && !already {
-		elapsed := now.Sub(g.refill).Minutes()
+		// A clock stepped back must not count as negative time: that would
+		// drain the budget and refuse every action until the clock caught up.
+		elapsed := max(0, now.Sub(g.refill).Minutes())
 		for c := range g.tokens {
 			g.tokens[c] = min(g.rate(c), g.tokens[c]+elapsed*g.rate(c))
 		}

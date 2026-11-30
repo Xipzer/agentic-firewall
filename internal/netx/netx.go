@@ -111,6 +111,14 @@ func IsHost(p netip.Prefix) bool {
 func Collapse(in []netip.Prefix) []netip.Prefix {
 	ps := make([]netip.Prefix, 0, len(in))
 	for _, p := range in {
+		if p.IsValid() && p.Addr().Is4In6() {
+			// A mapped IPv4 range belongs in the IPv4 sets, or the kernel
+			// would never match it against IPv4 packets.
+			if p.Bits() < 96 {
+				continue
+			}
+			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
+		}
 		if p.IsValid() {
 			ps = append(ps, p.Masked())
 		}

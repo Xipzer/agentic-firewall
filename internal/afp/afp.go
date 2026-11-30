@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -129,6 +130,9 @@ func (s Subject) Prefix() (netip.Prefix, error) {
 			return netip.Prefix{}, err
 		}
 		if p.Addr().Is4In6() {
+			if p.Bits() < 96 {
+				return netip.Prefix{}, fmt.Errorf("mapped prefix %s too wide", s.Value)
+			}
 			p = netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96)
 		}
 		return p.Masked(), nil
@@ -231,10 +235,14 @@ func ParseTTL(s string) (time.Duration, error) {
 	}
 	if n, ok := strings.CutSuffix(s, "d"); ok {
 		days, err := strconv.ParseFloat(n, 64)
-		if err != nil || days <= 0 {
+		// NaN, Inf and values past ~290 years do not fit a Duration.
+		if err != nil || !(days > 0 && days*float64(24*time.Hour) < math.MaxInt64) {
 			return 0, fmt.Errorf("bad ttl %q", s)
 		}
-		return time.Duration(days * float64(24*time.Hour)), nil
+		if d := time.Duration(days * float64(24*time.Hour)); d > 0 {
+			return d, nil
+		}
+		return 0, fmt.Errorf("bad ttl %q", s)
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil || d <= 0 {

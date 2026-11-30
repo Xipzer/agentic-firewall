@@ -4,9 +4,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
+	"regexp"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -285,8 +288,41 @@ func Load(path string) (Config, error) {
 	return c, c.Validate()
 }
 
+var (
+	feedName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	nftRate  = regexp.MustCompile(`^[1-9][0-9]{0,8}/(second|minute|hour)$`)
+	nftName  = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_]{0,31}$`)
+)
+
+// nonFinite lists every float field holding NaN or an infinity. A NaN makes
+// every comparison false, so it would slip past the range checks below and
+// quietly switch rails off (a NaN max_change accepts any feed refresh).
+func nonFinite(v reflect.Value, path string) []error {
+	switch v.Kind() {
+	case reflect.Float32, reflect.Float64:
+		if f := v.Float(); math.IsNaN(f) || math.IsInf(f, 0) {
+			return []error{fmt.Errorf("%s: %v is not a number afw can use", path, f)}
+		}
+	case reflect.Struct:
+		var errs []error
+		for i := 0; i < v.NumField(); i++ {
+			if v.Type().Field(i).IsExported() {
+				errs = append(errs, nonFinite(v.Field(i), path+"."+v.Type().Field(i).Name)...)
+			}
+		}
+		return errs
+	case reflect.Slice:
+		var errs []error
+		for i := 0; i < v.Len(); i++ {
+			errs = append(errs, nonFinite(v.Index(i), fmt.Sprintf("%s[%d]", path, i))...)
+		}
+		return errs
+	}
+	return nil
+}
+
 func (c *Config) Validate() error {
-	var errs []error
+	errs := nonFinite(reflect.ValueOf(*c), "config")
 	if c.Role != "host" && c.Role != "gateway" {
 		errs = append(errs, fmt.Errorf("role %q: want host or gateway", c.Role))
 	}
@@ -302,6 +338,18 @@ func (c *Config) Validate() error {
 	if !(0 < p.Observe && p.Observe < p.Throttle && p.Throttle < p.Drop && p.Drop <= 1) {
 		errs = append(errs, errors.New("policy thresholds must satisfy 0 < observe < throttle < drop <= 1"))
 	}
+	if !(p.TTLMultiplier >= 1) {
+		errs = append(errs, errors.New("policy ttl_multiplier must be at least 1: repeat offences never get shorter blocks"))
+	}
+	if !nftRate.MatchString(p.ThrottleRate) || !nftRate.MatchString(c.BreakGlass.PerSourceRate) {
+		errs = append(errs, errors.New("throttle_rate and breakglass per_source_rate look like 5/second (per second, minute or hour)"))
+	}
+	if h := c.Heuristics; h.Window <= 0 || h.LongWindow < h.Window || h.HandshakeWait <= 0 || h.ShortSession <= 0 {
+		errs = append(errs, errors.New("heuristics: need window > 0, long_window >= window, handshake_wait > 0 and short_session > 0"))
+	}
+	if h := c.Heuristics; h.RateWarn <= 0 || h.RateHigh < h.RateWarn || h.AggregateFactor < 1 {
+		errs = append(errs, errors.New("heuristics: need 0 < rate_warn <= rate_high and aggregate_factor >= 1"))
+	}
 	if p.BaseTTL <= 0 || p.MaxTTL < p.BaseTTL {
 		errs = append(errs, errors.New("policy ttl: need 0 < base_ttl <= max_ttl"))
 	}
@@ -311,8 +359,8 @@ func (c *Config) Validate() error {
 	if p.MinPrefix4 < 8 || p.MinPrefix6 < 16 {
 		errs = append(errs, errors.New("min_prefix too wide"))
 	}
-	if c.Budget.PerMinute <= 0 || c.Budget.MaxActive <= 0 {
-		errs = append(errs, errors.New("budget must be positive"))
+	if c.Budget.PerMinute <= 0 || c.Budget.MaxActive <= 0 || c.Budget.PerMinute > 100000 || c.Budget.MaxActive > 1<<20 {
+		errs = append(errs, errors.New("budget must be positive, per_minute at most 100000 and max_active at most 1048576"))
 	}
 	if b := c.BreakGlass; b.MinRate <= 0 || b.Surge < 1.5 || b.AbsRate <= b.MinRate || b.FailRatio <= 0 || b.FailRatio > 1 ||
 		b.Hold <= 0 || b.NewcomerRate <= 0 || b.Sensitivity < 1 || b.BudgetFactor < 1 || b.BudgetFactor > 20 {
@@ -360,10 +408,27 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("device %q: needs a name and either mac or addr", dv.Name))
 		}
 	}
-	if c.MaxSubjects < 128 {
-		errs = append(errs, errors.New("max_subjects must be at least 128"))
+	if c.MaxSubjects < 128 || c.MaxSubjects > 1<<22 {
+		errs = append(errs, errors.New("max_subjects must be between 128 and 4194304"))
 	}
+	if c.Log.Path != "" && c.Log.Path != "-" && (c.Log.MaxMB < 1 || c.Log.MaxMB > 1<<20) {
+		errs = append(errs, errors.New("log: max_mb must be between 1 and 1048576, or the journal could fill the disk"))
+	}
+	if !nftName.MatchString(c.NFT.Table) || c.NFT.LogRate < 1 || c.NFT.OnExit != "keep" && c.NFT.OnExit != "teardown" {
+		errs = append(errs, errors.New("nft: need a table name of letters, digits and _, log_rate >= 1 and on_exit keep or teardown"))
+	}
+	names := map[string]bool{}
 	for _, f := range c.Feeds {
+		// The name keys the feed's state and its cache file, so it must be
+		// unique (two feeds sharing a name would swap lists, a benign list
+		// becoming a drop list) and safe as a file name.
+		if !feedName.MatchString(f.Name) || names[f.Name] {
+			errs = append(errs, fmt.Errorf("feed %q: names must be unique and use only letters, digits, '.', '_' and '-'", f.Name))
+		}
+		names[f.Name] = true
+		if f.Weight < 0 || f.Weight > 1 || f.MaxChange < 0 || f.MaxChange > 1 || f.MinScore < 0 {
+			errs = append(errs, fmt.Errorf("feed %s: need 0 <= weight <= 1, 0 <= max_change <= 1 and min_score >= 0", f.Name))
+		}
 		if f.Name == "" || f.URL == "" {
 			errs = append(errs, errors.New("feed needs name and url"))
 		}
@@ -388,6 +453,9 @@ func (c *Config) Validate() error {
 	}
 	if len(c.Crosstalk.Peers) > 0 && c.Crosstalk.KeyFile == "" {
 		errs = append(errs, errors.New("crosstalk peers need key_file"))
+	}
+	if x := c.Crosstalk; len(x.Peers) > 0 && (x.PerMinute < 1 || x.MaxSkew <= 0 || x.MaxTTL <= 0 || x.MaxTTL.D() > 24*time.Hour) {
+		errs = append(errs, errors.New("crosstalk: need per_minute >= 1, max_skew > 0 and 0 < max_ttl <= 24h; zero would switch the limit off"))
 	}
 	var err error
 	if c.protected, err = parseList(c.Protected); err != nil {

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Xipzer/agentic-firewall/internal/config"
+	"github.com/Xipzer/agentic-firewall/internal/lines"
 	"github.com/Xipzer/agentic-firewall/internal/netx"
 )
 
@@ -45,41 +46,40 @@ func Parse(r io.Reader, minScore int) ([]netip.Prefix, int) {
 	}
 	var out []netip.Prefix
 	bad := 0
-	s := bufio.NewScanner(br)
-	s.Buffer(make([]byte, 64<<10), 1<<20)
-	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
+	// One over-long line must not end the read: the rest of the list still counts.
+	skipped, _ := lines.Each(br, func(raw []byte) {
+		line := strings.TrimSpace(string(raw))
 		if line == "" || line[0] == '#' || line[0] == ';' || strings.HasPrefix(line, "//") {
-			continue
+			return
 		}
 		if line[0] == '{' {
 			var obj map[string]any
 			if json.Unmarshal([]byte(line), &obj) != nil {
 				bad++
-				continue
+				return
 			}
 			if line = addrField(obj); line == "" {
-				continue // metadata line
+				return // metadata line
 			}
 		}
 		tok := strings.FieldsFunc(line, func(r rune) bool { return r == ' ' || r == '\t' || r == ';' || r == ',' || r == '#' })
 		if len(tok) == 0 {
-			continue
+			return
 		}
 		if minScore > 0 {
 			n, err := strconv.Atoi(safeIndex(tok, 1))
 			if err != nil || n < minScore {
-				continue
+				return
 			}
 		}
 		p, err := netx.ParsePrefixOrAddr(tok[0])
 		if err != nil {
 			bad++
-			continue
+			return
 		}
 		out = append(out, p)
-	}
-	return out, bad
+	})
+	return out, bad + skipped
 }
 
 func safeIndex(ss []string, i int) string {

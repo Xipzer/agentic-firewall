@@ -54,20 +54,42 @@ func Token(a netip.Addr, key []byte) string {
 	return "lan-" + hex.EncodeToString(m.Sum(nil))[:8]
 }
 
+// maxAddrText is the longest textual address: ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255.
+const maxAddrText = 45
+
+// redactRun redacts the addresses inside one run of address characters.
+// Addresses do not always stand alone: a word made of hex letters ("id:",
+// "add:"), a port, a trailing dot or a wider IPv6 form ("::10.0.0.5",
+// "64:ff9b::10.0.0.5") can share the run. So at each position it takes the
+// longest address that starts there. A hidden one becomes its token; a
+// public IPv6 one is passed through one group at a time, so a hidden address
+// written inside it is still found.
 func redactRun(run string, hide []netip.Prefix, key []byte) string {
-	trimmed := strings.TrimRight(run, ".:")
-	tail := run[len(trimmed):]
-	if a, err := netip.ParseAddr(trimmed); err == nil {
-		if netx.Contains(hide, a) {
-			return Token(a, key) + tail
+	var b strings.Builder
+	for i := 0; i < len(run); {
+		end := -1
+		var a netip.Addr
+		for j := min(len(run), i+maxAddrText); j > i; j-- {
+			if x, err := netip.ParseAddr(run[i:j]); err == nil {
+				end, a = j, x
+				break
+			}
 		}
-		return run
-	}
-	// IPv4 with a port, e.g. 192.168.1.2:22
-	if i := strings.LastIndexByte(trimmed, ':'); i > 0 && strings.Count(trimmed, ":") == 1 {
-		if a, err := netip.ParseAddr(trimmed[:i]); err == nil && netx.Contains(hide, a) {
-			return Token(a, key) + trimmed[i:] + tail
+		switch {
+		case end < 0:
+			b.WriteByte(run[i])
+			i++
+		case netx.Contains(hide, a):
+			b.WriteString(Token(a, key))
+			i = end
+		case strings.IndexByte(run[i:end], ':') >= 0:
+			k := i + strings.IndexByte(run[i:end], ':') + 1
+			b.WriteString(run[i:k])
+			i = k
+		default:
+			b.WriteString(run[i:end])
+			i = end
 		}
 	}
-	return run
+	return b.String()
 }

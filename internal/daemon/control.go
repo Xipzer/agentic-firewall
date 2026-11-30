@@ -169,6 +169,16 @@ func (d *Daemon) ServeControl(ctx context.Context, path string, onPanic func()) 
 		return err
 	}
 	_ = os.Chmod(path, 0o600)
+	srv := &http.Server{Handler: d.controlHandler(onPanic), ReadHeaderTimeout: 5 * time.Second}
+	go func() { <-ctx.Done(); _ = srv.Close(); _ = os.Remove(path) }()
+	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// controlHandler is the admin API behind the control socket.
+func (d *Daemon) controlHandler(onPanic func()) http.Handler {
 	mux := http.NewServeMux()
 	reply := func(w http.ResponseWriter, v any, err error) {
 		w.Header().Set("Content-Type", "application/json")
@@ -263,10 +273,5 @@ func (d *Daemon) ServeControl(ctx context.Context, path string, onPanic func()) 
 			go onPanic()
 		}
 	})
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
-	go func() { <-ctx.Done(); _ = srv.Close(); _ = os.Remove(path) }()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return mux
 }
