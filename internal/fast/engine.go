@@ -92,6 +92,7 @@ type subject struct {
 	internal  bool
 	dir       Direction
 	elem      *list.Element
+	proven    bool // in the proven pool: see prove
 	lastSeen  time.Time
 	newConns  counter // all new flows, short window
 	estConns  counter // completed handshakes, short window
@@ -126,25 +127,39 @@ type stageRec struct {
 const ChainWindow = 3 * time.Hour
 
 type activeAction struct {
-	action afp.Action
-	until  time.Time
-	peer   bool
-	spoof  bool
-	stages int
+	// action is what the guard admitted (see Settle); proposed is what the
+	// fast tier asked for, which decides whether to propose again.
+	action, proposed afp.Action
+	until            time.Time
+	// retry is when a proposal the guard refused for lack of budget is made again
+	retry   time.Time
+	counted bool // this proposal added an offence
+	peer    bool
+	spoof   bool
+	stages  int
 }
+
+// RetryRefused is how soon a proposal the action budget refused is made
+// again while the evidence keeps coming.
+const RetryRefused = 10 * time.Second
 
 type Engine struct {
 	p        Params
 	subjects map[netip.Prefix]*subject
-	lru      *list.List
-	flows    map[flowKey]*flowRec
-	pending  []pendingItem
-	dirty    map[netip.Prefix]struct{}
-	active   map[netip.Prefix]activeAction
-	offences map[netip.Prefix]int
-	grace    map[netip.Prefix]time.Time
-	ended    map[flowKey]time.Time
-	trust    map[netip.Prefix]*TrustRecord
+	// Subjects are kept in two least-recently-used pools. lru holds those
+	// with only forgeable evidence and is evicted first; proven holds those
+	// with evidence that cannot be forged (see prove).
+	lru, proven *list.List
+	flows       map[flowKey]*flowRec
+	pending     []pendingItem
+	dirty       map[netip.Prefix]struct{}
+	active      map[netip.Prefix]activeAction
+	offences    map[netip.Prefix]int
+	grace       map[netip.Prefix]time.Time
+	ended       map[flowKey]time.Time
+	trust       map[netip.Prefix]*TrustRecord
+	// trustRange indexes trust records by /24 (IPv4) or /48 (IPv6)
+	trustRange map[netip.Prefix]map[netip.Prefix]struct{}
 	// localFlag records until when the fast tier's own evidence flagged a subject
 	localFlag map[netip.Prefix]time.Time
 	// network-wide inbound pressure, read by the posture controller
@@ -196,9 +211,9 @@ func New(p Params) *Engine {
 	if p.MaxFlows == 0 {
 		p.MaxFlows = p.MaxSubjects * 8
 	}
-	e := &Engine{p: p, subjects: map[netip.Prefix]*subject{}, lru: list.New(), flows: map[flowKey]*flowRec{},
+	e := &Engine{p: p, subjects: map[netip.Prefix]*subject{}, lru: list.New(), proven: list.New(), flows: map[flowKey]*flowRec{},
 		dirty: map[netip.Prefix]struct{}{}, active: map[netip.Prefix]activeAction{}, offences: map[netip.Prefix]int{},
-		grace: map[netip.Prefix]time.Time{}, ended: map[flowKey]time.Time{}, trust: map[netip.Prefix]*TrustRecord{}, localFlag: map[netip.Prefix]time.Time{}, sens: map[uint16]bool{}, svc: map[uint16]bool{}}
+		grace: map[netip.Prefix]time.Time{}, ended: map[flowKey]time.Time{}, trust: map[netip.Prefix]*TrustRecord{}, trustRange: map[netip.Prefix]map[netip.Prefix]struct{}{}, localFlag: map[netip.Prefix]time.Time{}, sens: map[uint16]bool{}, svc: map[uint16]bool{}}
 	for _, port := range p.SensitivePorts {
 		e.sens[port] = true
 	}
@@ -233,7 +248,7 @@ func (e *Engine) Direction(src, dst netip.Addr) Direction {
 
 func (e *Engine) get(key netip.Prefix, agg, internal bool, now time.Time) *subject {
 	if s, ok := e.subjects[key]; ok {
-		e.lru.MoveToFront(s.elem)
+		e.pool(s).MoveToFront(s.elem)
 		s.lastSeen = now
 		return s
 	}
@@ -246,14 +261,38 @@ func (e *Engine) get(key netip.Prefix, agg, internal bool, now time.Time) *subje
 	s.elem = e.lru.PushFront(key)
 	e.subjects[key] = s
 	for len(e.subjects) > e.p.MaxSubjects {
-		old := e.lru.Back()
+		// Forgeable-only subjects go first, so a flood of forged addresses
+		// cannot push proven evidence about a real attacker out of memory.
+		l := e.lru
+		if l.Len() <= 1 && e.proven.Len() > 0 {
+			l = e.proven
+		}
+		old := l.Back()
 		k := old.Value.(netip.Prefix)
-		e.lru.Remove(old)
+		l.Remove(old)
 		delete(e.subjects, k)
 		delete(e.dirty, k)
 		e.Stats.Evicted++
 	}
 	return s
+}
+
+func (e *Engine) pool(s *subject) *list.List {
+	if s.proven {
+		return e.proven
+	}
+	return e.lru
+}
+
+// prove moves a subject into the proven pool once it has evidence that
+// cannot be forged: a decoy touch, password-guessing sessions, or a peer's
+// proven report. Only other proven subjects can push it out of memory.
+func (e *Engine) prove(s *subject) {
+	if s.proven || e.subjects[s.key] != s {
+		return
+	}
+	e.lru.Remove(s.elem)
+	s.elem, s.proven = e.proven.PushFront(s.key), true
 }
 
 // Ingest folds one sensor event into the per-subject state.
@@ -424,8 +463,9 @@ func (e *Engine) onEnd(ev Event, key flowKey, src, dst netip.Addr, dir Direction
 				n = 2
 			}
 			x.short.add(ev.Time, n)
+			e.prove(x)
 		case rec.established && k == rec.subj && !x.internal && ev.Time.Sub(rec.start) >= TrustSession:
-			e.recordTrust(k, ev.Time)
+			e.recordTrust(k, ev.Time, ev.Bytes, ev.Time.Sub(rec.start))
 		}
 		x.remember(ev)
 		e.dirty[k] = struct{}{}
@@ -452,51 +492,120 @@ const TrustSession = 30 * time.Second
 
 const maxTrust = 8192
 
+// maxTrustPerRange caps the sources still earning trust in one /24 or
+// /48. An IPv6 /48 alone holds 65 536 /64 subjects, enough to fill the
+// table and push every real regular out of it.
+const maxTrustPerRange = 64
+
+const (
+	// TrustSpread is how far apart the first and last qualifying sessions
+	// must be. Counting calendar days instead let sessions a few minutes
+	// either side of midnight count as two days.
+	TrustSpread = 20 * time.Hour
+	// Real use: this many bytes when the kernel counts them, or this long
+	// connected in total when byte counting is off (the default).
+	trustBytes     = 64 << 10
+	trustConnected = 2 * time.Minute
+)
+
 // TrustRecord is a source's history of legitimate sessions. It needs real
-// sessions on at least two different days, so it cannot be built in one
-// sitting just before an attack.
+// use spread over most of a day, so it cannot be built in one sitting just
+// before an attack.
 type TrustRecord struct {
 	Sessions int       `json:"sessions"`
 	Days     int       `json:"days"`
 	LastDay  int64     `json:"last_day"`
 	LastSeen time.Time `json:"last_seen"`
+	First    time.Time `json:"first"`
+	Bytes    uint64    `json:"bytes,omitempty"`
+	// Connected is the total time in qualifying sessions, in seconds.
+	Connected int64 `json:"connected_s,omitempty"`
 }
 
-func (e *Engine) recordTrust(k netip.Prefix, t time.Time) {
+func (r *TrustRecord) realUse() bool {
+	if r.Bytes > 0 {
+		return r.Bytes >= trustBytes
+	}
+	return time.Duration(r.Connected)*time.Second >= trustConnected
+}
+
+func (e *Engine) recordTrust(k netip.Prefix, t time.Time, bytes uint64, d time.Duration) {
 	r, ok := e.trust[k]
 	if !ok {
-		if len(e.trust) >= maxTrust {
-			e.evictTrust()
-		}
-		r = &TrustRecord{}
-		e.trust[k] = r
+		r = e.addTrust(k, TrustRecord{First: t}, t)
 	}
 	r.Sessions++
 	if day := t.Unix() / 86400; day != r.LastDay {
 		r.Days++
 		r.LastDay = day
 	}
+	r.Bytes += bytes
+	r.Connected += int64(d / time.Second)
 	r.LastSeen = t
 }
 
-func (e *Engine) evictTrust() {
-	var oldest netip.Prefix
-	var ot time.Time
-	for k, r := range e.trust {
-		if ot.IsZero() || r.LastSeen.Before(ot) {
-			oldest, ot = k, r.LastSeen
+// addTrust starts tracking a source. Sources still earning trust are evicted
+// before those that have earned it, first within the source's range and then
+// across the table.
+func (e *Engine) addTrust(k netip.Prefix, rec TrustRecord, now time.Time) *TrustRecord {
+	rk := netx.AggKey(k.Addr())
+	cands := 0
+	for m := range e.trustRange[rk] {
+		if !e.incumbent(m, now) {
+			cands++
 		}
 	}
-	delete(e.trust, oldest)
+	if cands >= maxTrustPerRange {
+		e.dropTrust(weakestTrust(e, e.trustRange[rk], now))
+	}
+	if len(e.trust) >= maxTrust {
+		e.dropTrust(weakestTrust(e, e.trust, now))
+	}
+	if e.trustRange[rk] == nil {
+		e.trustRange[rk] = map[netip.Prefix]struct{}{}
+	}
+	e.trustRange[rk][k] = struct{}{}
+	r := &rec
+	e.trust[k] = r
+	return r
 }
 
-// Incumbent reports whether a subject has earned trust: 3+ long sessions on
-// 2+ days, the last one within 30 days.
+// weakestTrust picks the record to evict from ks: the least recently seen
+// source that has not earned trust, or the least recently seen of all when
+// every one has.
+func weakestTrust[V any](e *Engine, ks map[netip.Prefix]V, now time.Time) netip.Prefix {
+	var pick netip.Prefix
+	var pt time.Time
+	pickInc := true
+	for k := range ks {
+		r := e.trust[k]
+		inc := e.incumbent(k, now)
+		if !pick.IsValid() || pickInc && !inc || pickInc == inc && r.LastSeen.Before(pt) {
+			pick, pt, pickInc = k, r.LastSeen, inc
+		}
+	}
+	return pick
+}
+
+func (e *Engine) dropTrust(k netip.Prefix) {
+	delete(e.trust, k)
+	rk := netx.AggKey(k.Addr())
+	if m := e.trustRange[rk]; m != nil {
+		delete(m, k)
+		if len(m) == 0 {
+			delete(e.trustRange, rk)
+		}
+	}
+}
+
+// Incumbent reports whether a subject has earned trust: 3+ long sessions
+// with real use, the first and last at least TrustSpread apart, the last
+// one within 30 days.
 func (e *Engine) Incumbent(k netip.Prefix, now time.Time) bool { return e.incumbent(k, e.at(now)) }
 
 func (e *Engine) incumbent(k netip.Prefix, now time.Time) bool {
 	r, ok := e.trust[k]
-	return ok && r.Sessions >= 3 && r.Days >= 2 && now.Sub(r.LastSeen) < 30*24*time.Hour
+	return ok && r.Sessions >= 3 && r.LastSeen.Sub(r.First) >= TrustSpread && r.realUse() && now.Sub(r.LastSeen) < 30*24*time.Hour
 }
 
 // TrustSnapshot and LoadTrust persist earned trust across restarts.
@@ -511,11 +620,23 @@ func (e *Engine) TrustSnapshot() map[string]TrustRecord {
 func (e *Engine) LoadTrust(m map[string]TrustRecord) {
 	for k, r := range m {
 		p, err := netip.ParsePrefix(k)
-		if err != nil || r.Sessions < 0 || r.Days < 0 || len(e.trust) >= maxTrust {
+		if err != nil || r.Sessions < 0 || r.Days < 0 || r.Connected < 0 || len(e.trust) >= maxTrust {
 			continue
 		}
-		rec := r
-		e.trust[p.Masked()] = &rec
+		if r.First.IsZero() {
+			// Saved before the spread rule. Three calendar days cannot be
+			// crossed in under a day, so those records keep their trust; two
+			// could be minutes either side of midnight, so they earn it again.
+			r.First = r.LastSeen
+			if r.Days >= 3 {
+				r.First, r.Connected = r.LastSeen.Add(-24*time.Hour), int64(trustConnected/time.Second)
+			}
+		}
+		p = p.Masked()
+		if _, ok := e.trust[p]; ok {
+			continue
+		}
+		e.addTrust(p, r, e.clock)
 	}
 }
 
@@ -539,6 +660,7 @@ func (e *Engine) AddCanary(src, dst netip.AddrPort, now time.Time) {
 	s.dir = dir
 	s.canary.add(now, 1)
 	s.canaryPort = dst.Port()
+	e.prove(s)
 	s.remember(Event{Time: now, Kind: KindEstablished, Proto: ProtoTCP, Src: src, Dst: dst})
 	e.dirty[s.key] = struct{}{}
 }
@@ -672,7 +794,32 @@ func (e *Engine) AddPeer(subj netip.Prefix, node string, weight float64, spoofab
 		s.peers = map[string]peerEvidence{}
 	}
 	s.peers[node] = peerEvidence{weight: weight, spoofable: spoofable, until: now.Add(ttl), reason: reason}
+	if !spoofable {
+		e.prove(s)
+	}
 	e.dirty[subj] = struct{}{}
+}
+
+// Settle records what the guard admitted for the subject's latest decision,
+// which may be less than the fast tier proposed. What afw shows and what it
+// decides next follow what was done, not what was proposed. With retry (the
+// action budget refused it, or it never reached the enforcer) the proposal
+// is made again after RetryRefused, so the attacker is not left free.
+func (e *Engine) Settle(subj netip.Prefix, admitted afp.Action, retry bool, now time.Time) {
+	now = e.at(now)
+	a, ok := e.active[subj]
+	if !ok || admitted.Severity() >= a.action.Severity() {
+		return
+	}
+	if a.counted && admitted.Severity() < afp.ActionThrottle.Severity() && e.offences[subj] > 0 {
+		e.offences[subj]-- // nothing was enforced, so it was not an offence punished
+		a.counted = false
+	}
+	a.action = admitted
+	if retry {
+		a.retry = now.Add(RetryRefused)
+	}
+	e.active[subj] = a
 }
 
 // Release forgets the active action on a subject. With grace > 0 the subject
@@ -940,14 +1087,18 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 
 	cur, has := e.active[s.key]
 	if has && now.Before(cur.until) {
+		ref := cur.proposed
+		if !cur.retry.IsZero() && !now.Before(cur.retry) {
+			ref = cur.action // refused for lack of budget: propose again
+		}
 		// Re-issue only on escalation, or to renew a block that is about to lapse while still deserved.
-		same := act.Severity() == cur.action.Severity()
+		same := act.Severity() == ref.Severity()
 		renew := same && cur.until.Sub(now) < e.p.P.BaseTTL.D()/4
 		// A throttle that now has drop-level but spoofable evidence is re-issued once so it gets escalated.
 		newlySpoofLimited := same && spoofLimited && !cur.spoof
 		// A chain that gained a stage is re-issued so the progression is recorded and escalated.
 		newStage := same && len(stages) > cur.stages
-		if act.Severity() < cur.action.Severity() || (same && !renew && !newlySpoofLimited && !newStage) {
+		if act.Severity() < ref.Severity() || (same && !renew && !newlySpoofLimited && !newStage) {
 			return Decision{}, false
 		}
 	}
@@ -956,7 +1107,8 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 	// Only proven evidence lengthens punishment. Otherwise an attacker spoofing
 	// a victim's address could ratchet the victim's throttle up to 24 hours.
 	proven := !spoofLimited && nonSpoof >= e.p.P.Throttle
-	if proven && act.Severity() >= afp.ActionThrottle.Severity() && (!alreadyEnforced || cur.until.Sub(now) < e.p.P.BaseTTL.D()/4) {
+	counted := proven && act.Severity() >= afp.ActionThrottle.Severity() && (!alreadyEnforced || cur.until.Sub(now) < e.p.P.BaseTTL.D()/4)
+	if counted {
 		offences++
 		e.offences[s.key] = offences
 		if len(e.offences) > e.p.MaxSubjects {
@@ -971,7 +1123,7 @@ func (e *Engine) evaluate(s *subject, now time.Time) (Decision, bool) {
 	if alreadyEnforced && cur.until.After(now.Add(ttl)) {
 		ttl = cur.until.Sub(now)
 	}
-	e.active[s.key] = activeAction{action: act, until: now.Add(ttl), peer: peerDerived, spoof: spoofLimited, stages: len(stages)}
+	e.active[s.key] = activeAction{action: act, proposed: act, until: now.Add(ttl), counted: counted, peer: peerDerived, spoof: spoofLimited, stages: len(stages)}
 	d := Decision{Subject: s.key, Action: act, Score: round(score), NonSpoofScore: round(nonSpoof), TTL: ttl,
 		Signals: sigs, Internal: s.internal, Aggregate: s.agg, SpoofLimited: spoofLimited, PeerDerived: peerDerived,
 		Offences: offences, Evidence: slices.Clone(s.evidence), Direction: s.dir, Incumbent: incumbent,

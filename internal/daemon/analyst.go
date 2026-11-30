@@ -64,6 +64,8 @@ const (
 	strikeLimit      = 3
 	strikeWindow     = 24 * time.Hour
 	adviceTTL        = 10 * time.Minute // how long one piece of advice counts
+	// briefingsPerMinute bounds what the adviser can make afw compute.
+	briefingsPerMinute = 30
 )
 
 type adviser struct {
@@ -71,6 +73,7 @@ type adviser struct {
 	strikes    []time.Time
 	suspended  time.Time
 	recent     []time.Time
+	briefs     []time.Time
 	influenced map[netip.Prefix]time.Time
 	redactKey  []byte
 	accepted   uint64
@@ -91,13 +94,97 @@ func (d *Daemon) hidden() []netip.Prefix {
 	return append(append(append([]netip.Prefix(nil), d.internal...), d.local...), d.Guard.Protected()...)
 }
 
-// Briefing is the redacted context pack an adviser receives.
+// Briefing is the redacted context pack an adviser receives. A question
+// about an inside or protected address gets the same "nothing matches" as
+// one about an address afw has never seen, so asking cannot map the network.
 func (d *Daemon) Briefing(q string) (string, bool) {
 	id, ok := d.Graph.Resolve(q)
-	if !ok {
+	if !ok || d.hiddenNode(id) {
 		return "", false
 	}
 	return graph.Redact(d.Graph.Pack(id, 60), d.hidden(), d.adv.redactKey), true
+}
+
+// hiddenNode reports whether a subject or asset node names a hidden address.
+func (d *Daemon) hiddenNode(id string) bool {
+	n, _ := d.Graph.Node(id)
+	var p netip.Prefix
+	switch n.Kind {
+	case graph.KindSubject:
+		var err error
+		if p, err = netx.ParsePrefixOrAddr(strings.TrimPrefix(id, "subject:")); err != nil {
+			return true
+		}
+	case graph.KindAsset:
+		s := strings.TrimPrefix(id, "asset:")
+		if i := strings.LastIndexByte(s, '/'); i >= 0 {
+			s = s[:i]
+		}
+		ap, err := netip.ParseAddrPort(s)
+		if err != nil {
+			return true
+		}
+		p = netip.PrefixFrom(ap.Addr().Unmap(), ap.Addr().Unmap().BitLen())
+	default:
+		return false
+	}
+	return netx.Overlaps(p, d.hidden())
+}
+
+func (a *adviser) allowBriefing(now time.Time) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cut := now.Add(-time.Minute)
+	for len(a.briefs) > 0 && !a.briefs[0].After(cut) {
+		a.briefs = a.briefs[1:]
+	}
+	if len(a.briefs) >= briefingsPerMinute {
+		return false
+	}
+	a.briefs = append(a.briefs, now)
+	return true
+}
+
+func (d *Daemon) adviserPath() string { return filepath.Join(d.Cfg.StateDir, "adviser.json") }
+
+type adviserState struct {
+	Suspended time.Time   `json:"suspended_until"`
+	Strikes   []time.Time `json:"strikes"`
+}
+
+// loadAdviser restores a suspension, so restarting afw does not lift it.
+func (d *Daemon) loadAdviser() {
+	if d.NoState {
+		return
+	}
+	b, err := os.ReadFile(d.adviserPath())
+	if err != nil {
+		return
+	}
+	var st adviserState
+	if json.Unmarshal(b, &st) != nil {
+		// Unreadable: treat it as suspended. Only a person can resume it.
+		st.Suspended = d.Now().Add(strikeWindow)
+		d.Log.Warn("adviser state unreadable; keeping the adviser suspended until `afw analyst resume`")
+	}
+	d.adv.mu.Lock()
+	d.adv.suspended, d.adv.strikes = st.Suspended, st.Strikes
+	d.adv.mu.Unlock()
+}
+
+// saveAdviser is called with d.adv.mu held.
+func (d *Daemon) saveAdviser() {
+	if d.NoState {
+		return
+	}
+	b, err := json.Marshal(adviserState{Suspended: d.adv.suspended, Strikes: d.adv.strikes})
+	if err != nil || os.MkdirAll(d.Cfg.StateDir, 0o750) != nil {
+		return
+	}
+	tmp := d.adviserPath() + ".tmp"
+	if os.WriteFile(tmp, b, 0o640) == nil {
+		_ = os.Rename(tmp, d.adviserPath())
+	}
 }
 
 // Propose takes one raw answer from the adviser. It returns what afw did with it.
@@ -227,6 +314,7 @@ func (d *Daemon) proposalOutcome(ctx context.Context, p *Proposal, why string, s
 			a.suspended = now.Add(strikeWindow)
 			suspendNow = true
 		}
+		d.saveAdviser()
 	}
 	res := ProposalResult{Refused: why, Strikes: len(a.strikes), Suspended: now.Before(a.suspended)}
 	var undo []netip.Prefix
@@ -272,6 +360,7 @@ func (d *Daemon) suspendAdviser(ctx context.Context, undo []netip.Prefix, ref, w
 func (d *Daemon) ResumeAdviser() {
 	d.adv.mu.Lock()
 	d.adv.suspended, d.adv.strikes = time.Time{}, nil
+	d.saveAdviser()
 	d.adv.mu.Unlock()
 }
 
@@ -302,6 +391,10 @@ func (d *Daemon) ServeAdviser(ctx context.Context, path string) error {
 	_ = os.Chmod(path, 0o660)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /briefing", func(w http.ResponseWriter, r *http.Request) {
+		if !d.adv.allowBriefing(d.Now()) {
+			http.Error(w, "too many briefings; try again in a minute", http.StatusTooManyRequests)
+			return
+		}
 		text, ok := d.Briefing(r.URL.Query().Get("q"))
 		if !ok {
 			http.Error(w, "nothing matches", http.StatusNotFound)

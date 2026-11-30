@@ -6,6 +6,13 @@
 // Loop and cascade control: only verdicts a node reached from its own
 // evidence are published (hops 0); received verdicts are stamped hops 1 and
 // are never relayed. Messages are HMAC-signed, time-bounded and de-duplicated.
+//
+// Each pair of nodes shares its own key (peers[].key_file), so a node's
+// identity is bound to its key: holding one peer's key does not let a node
+// sign as another. The mesh-wide crosstalk.key_file is still accepted for
+// peers that have no key of their own, so a mesh can move one link at a
+// time; while any peer uses it, that peer can be impersonated by every
+// other node holding it.
 package crosstalk
 
 import (
@@ -21,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -51,7 +59,7 @@ type Received struct {
 
 type Bus struct {
 	node    string
-	key     []byte
+	keys    *Keys
 	peers   map[string]config.Peer
 	maxSkew time.Duration
 	limit   int
@@ -80,8 +88,75 @@ func LoadKey(path string) ([]byte, error) {
 	return k, nil
 }
 
+// Keys are the HMAC keys for each peer: its own, or the shared one.
+type Keys struct {
+	shared []byte
+	peer   map[string][]byte
+}
+
+func (k *Keys) of(node string) []byte {
+	if p, ok := k.peer[node]; ok {
+		return p
+	}
+	return k.shared
+}
+
+// Shared lists the peers that still use the mesh-wide key.
+func (k *Keys) Shared() []string {
+	var out []string
+	for n, key := range k.peer {
+		if bytes.Equal(key, k.shared) {
+			out = append(out, n)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// LoadKeys reads every peer's key. A peer without key_file uses the shared
+// crosstalk.key_file. Two peers may not share a key of their own, and no
+// peer's own key may equal the shared one, or one could sign as the other.
+func LoadKeys(c config.Crosstalk) (*Keys, error) {
+	k := &Keys{peer: map[string][]byte{}}
+	if c.KeyFile != "" {
+		key, err := LoadKey(c.KeyFile)
+		if err != nil {
+			return nil, err
+		}
+		k.shared = key
+	}
+	owner := map[string]string{}
+	for _, p := range c.Peers {
+		if p.KeyFile == "" {
+			if k.shared == nil {
+				return nil, fmt.Errorf("peer %s has no key_file and there is no shared key_file", p.Node)
+			}
+			k.peer[p.Node] = k.shared
+			continue
+		}
+		key, err := LoadKey(p.KeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("peer %s: %w", p.Node, err)
+		}
+		if bytes.Equal(key, k.shared) {
+			return nil, fmt.Errorf("peer %s: its own key is the shared key; give it a key of its own", p.Node)
+		}
+		if o, dup := owner[string(key)]; dup {
+			return nil, fmt.Errorf("peers %s and %s have the same key, so each could sign as the other", o, p.Node)
+		}
+		owner[string(key)] = p.Node
+		k.peer[p.Node] = key
+	}
+	return k, nil
+}
+
+// New builds a bus on which every peer uses one shared key.
 func New(node string, key []byte, c config.Crosstalk) *Bus {
-	b := &Bus{node: node, key: key, peers: map[string]config.Peer{}, maxSkew: c.MaxSkew.D(), limit: c.PerMinute,
+	return NewKeyed(node, &Keys{shared: key}, c)
+}
+
+func NewKeyed(node string, keys *Keys, c config.Crosstalk) *Bus {
+	b := &Bus{node: node, keys: keys, peers: map[string]config.Peer{}, maxSkew: c.MaxSkew.D(), limit: c.PerMinute,
 		client: &http.Client{Timeout: 3 * time.Second}, now: time.Now,
 		seen: map[string]*list.Element{}, order: list.New(), counts: map[string]int{},
 		Inbox: make(chan Received, 256), outbox: make(chan []byte, 256)}
@@ -127,7 +202,7 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.reject(w, http.StatusRequestEntityTooLarge, "too large")
 		return
 	}
-	if !hmac.Equal([]byte(r.Header.Get("X-AFP-Signature")), []byte(Sign(b.key, node, body))) {
+	if k := b.keys.of(node); len(k) == 0 || !hmac.Equal([]byte(r.Header.Get("X-AFP-Signature")), []byte(Sign(k, node, body))) {
 		b.reject(w, http.StatusUnauthorized, "bad signature")
 		return
 	}
@@ -154,8 +229,9 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	id := node + "\n" + v.ID // one peer cannot use up another's ids
 	b.mu.Lock()
-	if _, dup := b.seen[v.ID]; dup {
+	if _, dup := b.seen[id]; dup {
 		b.mu.Unlock()
 		b.reject(w, http.StatusConflict, "replay")
 		return
@@ -169,7 +245,7 @@ func (b *Bus) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		b.reject(w, http.StatusTooManyRequests, "peer rate limit")
 		return
 	}
-	b.seen[v.ID] = b.order.PushBack(v.ID)
+	b.seen[id] = b.order.PushBack(id)
 	for b.order.Len() > 8192 {
 		old := b.order.Front()
 		delete(b.seen, old.Value.(string))
@@ -215,21 +291,26 @@ func (b *Bus) Publish(v *afp.Verdict) {
 	}
 }
 
-// Run sends queued verdicts until ctx ends. Peer failures are counted and
-// ignored: every node stays fully functional on its own.
+// Run sends queued verdicts until ctx ends. Each peer has its own queue
+// and sender, so a slow or dead peer only delays itself. Peer failures are
+// counted and ignored: every node stays fully functional on its own.
 func (b *Bus) Run(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case body := <-b.outbox:
-			sig := Sign(b.key, b.node, body)
-			var wg sync.WaitGroup
-			for _, p := range b.peers {
-				wg.Add(1)
-				go func(p config.Peer) {
-					defer wg.Done()
-					err := b.send(ctx, p, body, sig)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	queues := make([]chan []byte, 0, len(b.peers))
+	for _, p := range b.peers {
+		q := make(chan []byte, 256)
+		queues = append(queues, q)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := b.keys.of(p.Node)
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case body := <-q:
+					err := b.send(ctx, p, body, Sign(key, b.node, body))
 					b.mu.Lock()
 					if err != nil {
 						b.Stats.SendErrors++
@@ -237,9 +318,24 @@ func (b *Bus) Run(ctx context.Context) {
 						b.Stats.Sent++
 					}
 					b.mu.Unlock()
-				}(p)
+				}
 			}
-			wg.Wait()
+		}()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case body := <-b.outbox:
+			for _, q := range queues {
+				select {
+				case q <- body:
+				default:
+					b.mu.Lock()
+					b.Stats.Dropped++
+					b.mu.Unlock()
+				}
+			}
 		}
 	}
 }

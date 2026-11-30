@@ -51,6 +51,9 @@ const (
 	MaxPeers   = 64
 	MaxHolds   = 64
 	maxReasons = 8
+	// maxUnproven bounds the records known only from evidence that could be
+	// forged, so a flood of made-up addresses cannot fill the register.
+	maxUnproven = MaxDevices / 8
 	// WatchFor is how long unproven suspicion lasts without fresh evidence.
 	WatchFor = 24 * time.Hour
 )
@@ -96,6 +99,9 @@ type Device struct {
 	Peers  map[netip.Addr]*Peer `json:"peers,omitempty"`
 	// Busy is set once the device has used more destinations than afw keeps.
 	Busy bool `json:"busy,omitempty"`
+	// Unproven is set while afw knows the address only from evidence that
+	// could be forged: it has never completed a connection.
+	Unproven bool `json:"unproven,omitempty"`
 }
 
 // Label is what the owner said about a device in the config.
@@ -161,13 +167,17 @@ func (r *Registry) add(id, mac string, now time.Time) *Device {
 	return d
 }
 
-// evict forgets the longest-silent devices, preferring ones nothing is known
-// against. A device on hold is never forgotten. It frees a sixteenth of the
+// evict forgets the longest-silent devices, preferring addresses that never
+// completed a connection, then ones nothing is known against. A device on
+// hold is never forgotten. It frees a sixteenth of the
 // register at once: one at a time costs a full scan per new device, which a
 // flood of new (or forged) inside addresses would turn into a stall.
 func (r *Registry) evict() {
-	rank := func(s State) int {
-		switch s {
+	rank := func(d *Device) int {
+		if d.Unproven {
+			return -1
+		}
+		switch d.State {
 		case Watch:
 			return 1
 		case Untrusted:
@@ -183,7 +193,7 @@ func (r *Registry) evict() {
 	}
 	sort.Slice(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
-		if ra, rb := rank(a.State), rank(b.State); ra != rb {
+		if ra, rb := rank(a), rank(b); ra != rb {
 			return ra < rb
 		}
 		if !a.Last.Equal(b.Last) {
@@ -295,6 +305,7 @@ func (r *Registry) Neighbours(ns []Neighbour, now time.Time) {
 				continue // never seen in traffic: not worth a record yet
 			}
 			d = r.add(id, mac, now)
+			d.Unproven = cur.Unproven
 			if cur.MAC == "" {
 				d.First = cur.First
 			}
@@ -317,6 +328,7 @@ func (r *Registry) Neighbours(ns []Neighbour, now time.Time) {
 				}
 			}
 			d.Busy = d.Busy || cur.Busy
+			d.Unproven = d.Unproven && cur.Unproven
 			r.remove(cur)
 		}
 		r.attach(d, a)
@@ -334,6 +346,7 @@ func (r *Registry) MACOf(a netip.Addr) string { return r.macOf[a.Unmap()] }
 // Peer records a destination the device completed a connection to.
 func (r *Registry) Peer(src, dst netip.Addr, now time.Time) {
 	d := r.Seen(src, now)
+	d.Unproven = false
 	dst = dst.Unmap()
 	p, ok := d.Peers[dst]
 	if !ok {
@@ -367,9 +380,20 @@ func (r *Registry) Peer(src, dst netip.Addr, now time.Time) {
 }
 
 // Flag lowers a device's trust on new evidence. It reports whether the state
-// changed. It never raises trust and never touches a hold.
+// changed. It never raises trust and never touches a hold. Evidence that
+// could be forged only makes a record in the share of the register kept for
+// such records; with no room it is dropped (nil), never at a real device's cost.
 func (r *Registry) Flag(a netip.Addr, class, detail string, proven bool, now time.Time) (*Device, bool) {
+	fresh := r.known(a) == nil
+	if fresh && !proven && !r.roomForUnproven() {
+		return nil, false
+	}
 	d := r.Seen(a, now)
+	if proven {
+		d.Unproven = false
+	} else if fresh {
+		d.Unproven = true
+	}
 	if n := len(d.Reasons); n == 0 || d.Reasons[n-1].Class != class || now.Sub(d.Reasons[n-1].TS) > time.Hour || proven && !d.Reasons[n-1].Proven {
 		if n >= maxReasons {
 			d.Reasons = d.Reasons[1:]
@@ -390,6 +414,40 @@ func (r *Registry) Flag(a netip.Addr, class, detail string, proven bool, now tim
 	}
 	d.State, d.Since = want, now
 	return d, true
+}
+
+func (r *Registry) known(a netip.Addr) *Device {
+	a = a.Unmap()
+	if d := r.devs[r.byAddr[a]]; d != nil {
+		return d
+	}
+	if mac := r.macOf[a]; mac != "" {
+		return r.devs["mac:"+mac]
+	}
+	return r.devs["ip:"+a.String()]
+}
+
+// roomForUnproven makes space for one more record backed only by forgeable
+// evidence. Such records only ever displace each other.
+func (r *Registry) roomForUnproven() bool {
+	n := 0
+	var oldest *Device
+	for _, d := range r.devs {
+		if d.Unproven && d.Hold == HoldNone {
+			n++
+			if oldest == nil || d.Last.Before(oldest.Last) || d.Last.Equal(oldest.Last) && d.ID < oldest.ID {
+				oldest = d
+			}
+		}
+	}
+	if n < maxUnproven && len(r.devs) < MaxDevices {
+		return true
+	}
+	if oldest == nil {
+		return false
+	}
+	r.remove(oldest)
+	return true
 }
 
 // Expire lets unproven suspicion lapse. Proven distrust never lapses.

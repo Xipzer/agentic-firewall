@@ -155,10 +155,12 @@ func (d *Daemon) flagDevice(dec fast.Decision, now time.Time) {
 	}
 	// Proof here means the device completed connections: to a decoy, or in
 	// the quick-fire pattern of password guessing. Anything a neighbour could
-	// produce by sending packets that carry this device's address is not proof.
+	// produce by sending packets that carry this device's address is not proof,
+	// and neither is a high rate of completed connections: a game update or a
+	// busy browser tab looks the same.
 	miss := 1.0
 	for _, s := range dec.Signals {
-		if !s.Spoofable && (s.Name == "canary" || s.Name == "short_sessions" || s.Name == "established_rate") {
+		if !s.Spoofable && (s.Name == "canary" || s.Name == "short_sessions") {
 			miss *= 1 - min(max(s.Weight, 0), 0.999)
 		}
 	}

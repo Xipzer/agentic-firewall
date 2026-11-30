@@ -419,3 +419,31 @@ func TestNetworkActionsNeedTheOwnersInterface(t *testing.T) {
 		t.Fatal("the owner's decision did not reach the enforcer")
 	}
 }
+
+// A busy inside device (a game update, a torrent client, a browser tab)
+// completes many outbound connections. That is not proof it is hostile: at
+// most it is watched. A decoy touch still is proof.
+func TestBusyInsideDeviceIsOnlyWatched(t *testing.T) {
+	r, _ := newRig(t)
+	busy := "192.168.1.60"
+	start := r.clock
+	for i := 0; i < 300; i++ {
+		at := start.Add(time.Duration(i) * 33 * time.Millisecond)
+		sp := fmt.Sprintf("%s:%d", busy, 30000+i)
+		dst := fmt.Sprintf("93.184.215.%d:443", 1+i%40)
+		r.ev(at, fast.KindNew, sp, dst)
+		r.ev(at.Add(20*time.Millisecond), fast.KindEstablished, sp, dst)
+	}
+	r.step(start.Add(11 * time.Second))
+	dev := r.d.Devices.Get(busy)
+	if dev == nil {
+		t.Fatal("the busy device was not seen")
+	}
+	if dev.State == device.Untrusted {
+		t.Fatalf("a busy device was marked proven hostile: %+v", dev)
+	}
+	r.decoy(busy)
+	if dev := r.d.Devices.Get(busy); dev == nil || dev.State != device.Untrusted {
+		t.Fatalf("a decoy touch is still proof: %+v", dev)
+	}
+}

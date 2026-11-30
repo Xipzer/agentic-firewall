@@ -11,6 +11,7 @@
 package graph
 
 import (
+	"container/list"
 	"encoding/json"
 	"io"
 	"net/netip"
@@ -68,15 +69,28 @@ type Edge struct {
 	Type EdgeType `json:"type"`
 }
 
-// Graph is safe for concurrent use. It is bounded: when full, the oldest
-// observations go first, then the oldest verdicts and explanations. Subjects,
-// assets, classes and incidents (the spine) are kept longest.
+// Graph is safe for concurrent use. It is bounded: when full, the least
+// recently touched node goes. Messages (observations, verdicts and the rest)
+// go first while they fill more than half the graph; otherwise the spine
+// (subjects, assets, classes, incidents, nodes) gives way, so a flood of
+// distinct sources can never crowd out every recent verdict.
 type Graph struct {
 	mu    sync.RWMutex
 	nodes map[string]*Node
 	out   map[string]map[edgeKey]struct{}
 	in    map[string]map[edgeKey]struct{}
 	max   int
+	leaf  *list.List // message nodes, least recently touched first
+	spine *list.List
+	at    map[string]*list.Element
+}
+
+func isSpine(k Kind) bool {
+	switch k {
+	case KindSubject, KindAsset, KindClass, KindIncident, KindNode:
+		return true
+	}
+	return false
 }
 
 type edgeKey struct {
@@ -88,14 +102,31 @@ func New(maxNodes int) *Graph {
 	if maxNodes <= 0 {
 		maxNodes = 200000
 	}
-	return &Graph{nodes: map[string]*Node{}, out: map[string]map[edgeKey]struct{}{}, in: map[string]map[edgeKey]struct{}{}, max: maxNodes}
+	return &Graph{nodes: map[string]*Node{}, out: map[string]map[edgeKey]struct{}{}, in: map[string]map[edgeKey]struct{}{}, max: maxNodes,
+		leaf: list.New(), spine: list.New(), at: map[string]*list.Element{}}
 }
 
+// touch records that id was seen. It returns nil if id already names a
+// node of another kind: an id never changes what it refers to.
 func (g *Graph) touch(id string, k Kind, t time.Time) *Node {
 	n, ok := g.nodes[id]
+	if ok && n.Kind != k {
+		return nil
+	}
 	if !ok {
 		n = &Node{ID: id, Kind: k, First: t, Last: t}
 		g.nodes[id] = n
+		l := g.leaf
+		if isSpine(k) {
+			l = g.spine
+		}
+		g.at[id] = l.PushBack(id)
+	} else if e := g.at[id]; e != nil {
+		if isSpine(k) {
+			g.spine.MoveToBack(e)
+		} else {
+			g.leaf.MoveToBack(e)
+		}
 	}
 	if t.After(n.Last) {
 		n.Last = t
@@ -150,23 +181,31 @@ func endpointSubject(ep string) string {
 }
 
 // Ingest indexes one AFP message. Unknown or invalid input is ignored.
+//
+// Verdicts received from a peer keep the peer's own ids, which can collide
+// with ours (we publish our ids to peers), so they are filed under
+// "peer:<node>/": a peer can add to what we know, never overwrite it.
 func (g *Graph) Ingest(msg any) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	defer g.evict()
 	switch m := msg.(type) {
 	case *afp.Observation:
 		n := g.touch(m.ID, KindObservation, m.TS)
+		if n == nil {
+			return
+		}
 		n.Attrs = map[string]any{"event": m.Event}
 		if m.Flow != nil {
 			n.Attrs["flow"] = m.Flow.Src + " -> " + m.Flow.Dst + " " + m.Flow.Proto
-			if s := endpointSubject(m.Flow.Src); s != "" {
-				g.touch(s, KindSubject, m.TS)
+			if s := endpointSubject(m.Flow.Src); s != "" && g.touch(s, KindSubject, m.TS) != nil {
 				g.link(m.ID, s, EdgeFrom)
 			}
 			if m.Flow.Direction == "inbound" || m.Flow.Direction == "internal" {
 				a := "asset:" + m.Flow.Dst + "/" + m.Flow.Proto
-				g.touch(a, KindAsset, m.TS)
-				g.link(m.ID, a, EdgeTouched)
+				if g.touch(a, KindAsset, m.TS) != nil {
+					g.link(m.ID, a, EdgeTouched)
+				}
 			}
 		}
 		if p, ok := m.Context["posture"]; ok {
@@ -174,65 +213,91 @@ func (g *Graph) Ingest(msg any) {
 			n.Attrs["reasons"] = m.Context["reasons"]
 		}
 	case *afp.Verdict:
-		n := g.touch(m.ID, KindVerdict, m.TS)
+		id, refs := m.ID, m.Refs
+		if m.Hops > 0 {
+			id, refs = foreign(m.Source.Node, m.ID), nil
+			for _, r := range m.Refs {
+				refs = append(refs, foreign(m.Source.Node, r))
+			}
+		}
+		n := g.touch(id, KindVerdict, m.TS)
+		if n == nil {
+			return
+		}
 		n.Attrs = map[string]any{"action": m.Action, "ttl": m.TTL, "confidence": m.Confidence, "reason": m.Reason,
 			"mode": m.Mode, "posture": m.Posture, "tier": m.Source.Tier}
 		s := SubjectID(m.Subject)
-		sn := g.touch(s, KindSubject, m.TS)
-		if m.Action == afp.ActionAllow {
-			g.link(m.ID, s, EdgeLifts)
-			sn.Attrs = setAttr(sn.Attrs, "state", "lifted")
-		} else {
-			g.link(m.ID, s, EdgeAbout)
-			if m.Action != afp.ActionObserve {
-				sn.Attrs = setAttr(sn.Attrs, "state", string(m.Action))
-				sn.Attrs = setAttr(sn.Attrs, "state_until", m.TS.Add(ttlOf(m.TTL)).UTC().Format(time.RFC3339))
+		if sn := g.touch(s, KindSubject, m.TS); sn != nil {
+			if m.Action == afp.ActionAllow {
+				g.link(id, s, EdgeLifts)
+				sn.Attrs = setAttr(sn.Attrs, "state", "lifted")
+			} else {
+				g.link(id, s, EdgeAbout)
+				if m.Action != afp.ActionObserve {
+					sn.Attrs = setAttr(sn.Attrs, "state", string(m.Action))
+					sn.Attrs = setAttr(sn.Attrs, "state_until", m.TS.Add(ttlOf(m.TTL)).UTC().Format(time.RFC3339))
+				}
 			}
 		}
-		if m.Class != "" {
-			g.touch("class:"+m.Class, KindClass, m.TS)
-			g.link(m.ID, "class:"+m.Class, EdgeClassified)
+		if m.Class != "" && g.touch("class:"+m.Class, KindClass, m.TS) != nil {
+			g.link(id, "class:"+m.Class, EdgeClassified)
 		}
-		if m.Source.Node != "" {
-			g.touch("node:"+m.Source.Node, KindNode, m.TS)
-			g.link(m.ID, "node:"+m.Source.Node, EdgeIssuedBy)
+		if m.Source.Node != "" && g.touch("node:"+m.Source.Node, KindNode, m.TS) != nil {
+			g.link(id, "node:"+m.Source.Node, EdgeIssuedBy)
 		}
-		for _, r := range m.Refs {
-			g.link(m.ID, r, EdgeEvidence)
+		for _, r := range refs {
+			g.link(id, r, EdgeEvidence)
 		}
 	case *afp.Escalation:
 		n := g.touch(m.ID, KindEscalation, m.TS)
+		if n == nil {
+			return
+		}
 		n.Attrs = map[string]any{"priority": m.Priority, "question": m.Question, "target": m.Target, "analyst": m.Context["analyst"]}
-		g.link(m.ID, SubjectID(m.Subject), EdgeAbout)
-		g.touch(SubjectID(m.Subject), KindSubject, m.TS)
+		if g.touch(SubjectID(m.Subject), KindSubject, m.TS) != nil {
+			g.link(m.ID, SubjectID(m.Subject), EdgeAbout)
+		}
 		for _, r := range m.Refs {
 			g.link(m.ID, r, EdgeEvidence)
 		}
-		if m.Class != "" {
-			g.touch("class:"+m.Class, KindClass, m.TS)
+		if m.Class != "" && g.touch("class:"+m.Class, KindClass, m.TS) != nil {
 			g.link(m.ID, "class:"+m.Class, EdgeClassified)
 		}
 		if m.Incident != "" {
-			in := g.touch(m.Incident, KindIncident, m.TS)
-			in.Attrs = setAttr(in.Attrs, "priority", m.Priority)
-			in.Attrs = setAttr(in.Attrs, "escalations", m.Context["incident_escalations"])
-			g.link(m.ID, m.Incident, EdgePartOf)
-			if m.Class != "" {
-				g.link(m.Incident, "class:"+m.Class, EdgeClassified)
+			if in := g.touch(m.Incident, KindIncident, m.TS); in != nil {
+				in.Attrs = setAttr(in.Attrs, "priority", m.Priority)
+				in.Attrs = setAttr(in.Attrs, "escalations", m.Context["incident_escalations"])
+				g.link(m.ID, m.Incident, EdgePartOf)
+				if m.Class != "" {
+					g.link(m.Incident, "class:"+m.Class, EdgeClassified)
+				}
 			}
 		}
 	case *afp.Explanation:
 		n := g.touch(m.ID, KindExplanation, m.TS)
+		if n == nil {
+			return
+		}
 		n.Attrs = map[string]any{"summary": m.Summary}
 		g.link(m.ID, m.About, EdgeExplains)
 	case *afp.Rule:
 		n := g.touch(m.ID, KindRule, m.TS)
+		if n == nil {
+			return
+		}
 		n.Attrs = map[string]any{"action": m.Action, "ttl": m.TTL, "match": m.Match}
 		for _, r := range append([]string{m.Provenance.Incident, m.Provenance.Explanation}, m.Provenance.Verdicts...) {
 			g.link(m.ID, r, EdgeProvenance)
 		}
 	}
-	g.evict()
+}
+
+// foreign names an id that another node issued.
+func foreign(node, id string) string {
+	if id == "" {
+		return id
+	}
+	return "peer:" + node + "/" + id
 }
 
 func setAttr(m map[string]any, k string, v any) map[string]any {
@@ -248,27 +313,16 @@ func ttlOf(s string) time.Duration {
 	return d
 }
 
-var evictOrder = []Kind{KindObservation, KindExplanation, KindVerdict, KindEscalation}
-
 func (g *Graph) evict() {
-	if len(g.nodes) <= g.max {
-		return
-	}
-	target := g.max * 9 / 10
-	for _, k := range evictOrder {
-		var ids []string
-		for id, n := range g.nodes {
-			if n.Kind == k {
-				ids = append(ids, id)
-			}
+	for len(g.nodes) > g.max {
+		l := g.spine
+		if g.leaf.Len() > g.max/2 || g.spine.Len() == 0 {
+			l = g.leaf
 		}
-		sort.Slice(ids, func(i, j int) bool { return g.nodes[ids[i]].Last.Before(g.nodes[ids[j]].Last) })
-		for _, id := range ids {
-			if len(g.nodes) <= target {
-				return
-			}
-			g.remove(id)
+		if l.Len() == 0 {
+			return
 		}
+		g.remove(l.Front().Value.(string))
 	}
 }
 
@@ -290,6 +344,11 @@ func (g *Graph) remove(id string) {
 	delete(g.out, id)
 	delete(g.in, id)
 	delete(g.nodes, id)
+	if e := g.at[id]; e != nil {
+		g.leaf.Remove(e) // list.Remove ignores an element of another list
+		g.spine.Remove(e)
+		delete(g.at, id)
+	}
 }
 
 // Decode parses one journal line into an AFP message (nil if not one).

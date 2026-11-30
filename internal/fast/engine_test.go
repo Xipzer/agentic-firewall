@@ -1,6 +1,7 @@
 package fast
 
 import (
+	"fmt"
 	"net/netip"
 	"testing"
 	"time"
@@ -457,5 +458,128 @@ func TestForgedStageCannotUpgradeToDrop(t *testing.T) {
 	d, _ := framed.last(victim + "/32")
 	if d.NonSpoofScore > base.NonSpoofScore {
 		t.Fatalf("forged traffic raised the proven score from %v to %v", base.NonSpoofScore, d.NonSpoofScore)
+	}
+}
+
+// session records a completed session from src lasting dur, with the byte
+// count conntrack reports at its end (zero when byte counting is off).
+func (s *sim) session(at time.Time, src string, port int, dur time.Duration, bytes uint64) {
+	sp, dst := netip.MustParseAddrPort(addrport(src, port)), netip.MustParseAddrPort("192.168.1.2:443")
+	s.ev(at, KindNew, sp.String(), dst.String())
+	s.ev(at.Add(50*time.Millisecond), KindEstablished, sp.String(), dst.String())
+	s.advance(at.Add(dur))
+	s.e.Ingest(Event{Time: at.Add(dur), Kind: KindEnd, Proto: ProtoTCP, Src: sp, Dst: dst, Bytes: bytes, Packets: bytes / 500})
+}
+
+// Trust needs real use spread over most of a day. Sessions either side of
+// midnight are minutes apart, not two days; idle sessions are not real use.
+func TestTrustNeedsARealSpreadAndRealUse(t *testing.T) {
+	inc := func(s *sim, ip string) bool { return s.e.Incumbent(netip.MustParsePrefix(ip+"/32"), s.now) }
+	s := newSim()
+	mid := time.Date(2026, 11, 18, 23, 57, 0, 0, time.UTC)
+	s.now = mid
+	for i, at := range []time.Duration{0, 40 * time.Second, 4 * time.Minute} {
+		s.session(mid.Add(at), "45.9.20.7", 40001+i, 31*time.Second, 0)
+	}
+	if inc(s, "45.9.20.7") {
+		t.Fatal("trust earned in minutes across midnight")
+	}
+	// Spread over a day, but every session idle: no real use with byte counting on.
+	s = newSim()
+	for i, at := range []time.Duration{0, 2 * time.Hour, 21 * time.Hour} {
+		s.session(s.at(at), "45.9.20.8", 40001+i, 31*time.Second, 400)
+	}
+	if inc(s, "45.9.20.8") {
+		t.Fatal("trust earned by idle sessions")
+	}
+	// Spread over less than a day of real use: still not trusted.
+	s = newSim()
+	for i, at := range []time.Duration{0, 2 * time.Hour, 12 * time.Hour, 19 * time.Hour} {
+		s.session(s.at(at), "45.9.20.9", 40001+i, 5*time.Minute, 1<<20)
+	}
+	if inc(s, "45.9.20.9") {
+		t.Fatal("trust earned in under a day")
+	}
+	s.session(s.at(21*time.Hour), "45.9.20.9", 40009, 5*time.Minute, 1<<20)
+	if !inc(s, "45.9.20.9") {
+		t.Fatal("real use over a day did not earn trust")
+	}
+	// A record saved before this rule, claiming two days, must earn it again.
+	s = newSim()
+	day := s.now.Unix() / 86400
+	s.e.LoadTrust(map[string]TrustRecord{"45.9.20.10/32": {Sessions: 3, Days: 2, LastDay: day, LastSeen: s.now},
+		"45.9.20.11/32": {Sessions: 9, Days: 4, LastDay: day, LastSeen: s.now}})
+	if inc(s, "45.9.20.10") || !inc(s, "45.9.20.11") {
+		t.Fatalf("saved trust: two-day record trusted=%v, four-day record trusted=%v", inc(s, "45.9.20.10"), inc(s, "45.9.20.11"))
+	}
+}
+
+// One range (an IPv6 /48 holds 65 536 /64 subjects) cannot fill the trust
+// table and push real regulars out, and a flood from many ranges evicts
+// newcomers before anyone who has earned trust.
+func TestTrustTableCannotBeWipedFromOneRange(t *testing.T) {
+	s := newSim()
+	regular := netip.MustParsePrefix("45.9.20.7/32")
+	for d := 0; d < 3; d++ {
+		s.longSession(s.at(time.Duration(d)*25*time.Hour), "45.9.20.7", 40000+d)
+	}
+	if !s.e.Incumbent(regular, s.now) {
+		t.Fatal("the regular did not earn trust")
+	}
+	flood := func(prefix string, n int) {
+		base := s.now.Add(time.Minute)
+		for i := 0; i < n; i++ {
+			sp := netip.MustParseAddrPort(fmt.Sprintf("[%s:%x::1]:30000", prefix, i))
+			at := base.Add(time.Duration(i) * time.Millisecond)
+			dst := netip.MustParseAddrPort("[2001:db8:1::2]:443")
+			s.e.Ingest(Event{Time: at, Kind: KindNew, Proto: ProtoTCP, Src: sp, Dst: dst})
+			s.e.Ingest(Event{Time: at, Kind: KindEstablished, Proto: ProtoTCP, Src: sp, Dst: dst})
+			s.e.Ingest(Event{Time: at.Add(31 * time.Second), Kind: KindEnd, Proto: ProtoTCP, Src: sp, Dst: dst})
+		}
+		s.now = base.Add(time.Hour)
+	}
+	flood("2001:db8:77", maxTrust)
+	n := 0
+	for k := range s.e.trust {
+		if k.Addr().Is6() {
+			n++
+		}
+	}
+	if n > maxTrustPerRange || !s.e.Incumbent(regular, s.now) {
+		t.Fatalf("one /48 holds %d trust records (cap %d); regular still trusted=%v", n, maxTrustPerRange, s.e.Incumbent(regular, s.now))
+	}
+	for r := 0; r < maxTrust/maxTrustPerRange+16; r++ { // past the table cap
+		flood(fmt.Sprintf("2001:db8:%x", 0x100+r), maxTrustPerRange)
+	}
+	if len(s.e.trust) > maxTrust || !s.e.Incumbent(regular, s.now) {
+		t.Fatalf("after a flood from many ranges: %d records, regular still trusted=%v", len(s.e.trust), s.e.Incumbent(regular, s.now))
+	}
+}
+
+// Failed attempts that conntrack reports can carry any source address, so a
+// flood of them is cheap. It must not push a real brute forcer's evidence
+// out of memory: proven evidence is evicted last.
+func TestForgedNoiseCannotEraseProvenEvidence(t *testing.T) {
+	s := newSim() // MaxSubjects 1024
+	n := 0
+	for i := 0; i < 40; i++ {
+		at := s.at(time.Duration(i) * 1500 * time.Millisecond)
+		sp := addrport("103.77.1.9", 50000+i)
+		s.ev(at, KindNew, sp, "192.168.1.2:22")
+		s.ev(at.Add(40*time.Millisecond), KindEstablished, sp, "192.168.1.2:22")
+		s.ev(at.Add(1200*time.Millisecond), KindEnd, sp, "192.168.1.2:22")
+		for j := 0; j < 1100; j++ {
+			n++
+			src := fmt.Sprintf("%d.%d.%d.%d:1234", 11+n%200, (n/200)%250, (n/50000)%250, 1+n%250)
+			s.e.Ingest(Event{Time: at.Add(1300 * time.Millisecond), Kind: KindEnd, Proto: ProtoTCP,
+				Src: netip.MustParseAddrPort(src), Dst: netip.MustParseAddrPort("192.168.1.2:80")})
+		}
+	}
+	s.advance(s.at(70 * time.Second))
+	if len(s.e.subjects) > 1024 {
+		t.Fatalf("subjects unbounded: %d", len(s.e.subjects))
+	}
+	if d, ok := s.last("103.77.1.9/32"); !ok || d.Action != afp.ActionDrop {
+		t.Fatalf("forged noise hid a real brute force: %+v (evicted %d)", d, s.e.Stats.Evicted)
 	}
 }

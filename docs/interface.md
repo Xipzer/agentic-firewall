@@ -63,7 +63,7 @@ Built to be read at a glance. It looks like a ruled ledger, not a stack of cards
 
 | View | The one question | What you see |
 |---|---|---|
-| **Now** | Is everything all right? | One large headline. Three numbers: blocked, slowed, watched. A strip of the last hour, one bar a minute. What needs you, each with one button. One line per restricted source, with a short bar that drains as its time runs out |
+| **Now** | Is everything all right? | One large headline. Three numbers: blocked, slowed, watched. A strip of the last hour, one bar a minute. What needs you, each with one button. One line per restricted source, with a short bar that drains as its time runs out. Only what the safety rails let through is listed: a proposal they refused or capped (budget, a protected address, an inside device) is not shown as a block |
 | **Activity** | What has afw decided? | One line per attacker: time, a square for how hard afw acted, the address, a pictogram and two words for the kind of attack |
 | **Network** | What is mine, and who can reach it? | One headline. The ports an outside address has connected to, with a lock button on admin ports. The devices inside, with the ones afw no longer trusts first |
 | **A source** (opens over any view) | What is this address? | Its state and time left, the attack as a path with arrows, each piece of evidence with a bar for how much it counted (striped when it could be faked), then its history |

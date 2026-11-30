@@ -46,7 +46,7 @@ var SensorStats func() map[string]uint64
 
 func (d *Daemon) Status(ctx context.Context) Status {
 	s := Status{Node: d.Cfg.Node, Role: d.Cfg.Role, Mode: d.Guard.Mode(), Uptime: d.Now().Sub(d.started).Round(time.Second).String(),
-		ActiveGuard: d.Guard.ActiveCount(), BudgetDenied: d.Guard.Exhausted, Feeds: d.Feeds.States(), JournalDrop: d.Journal.Dropped}
+		ActiveGuard: d.Guard.ActiveCount(), BudgetDenied: d.Guard.ExhaustedCount(), Feeds: d.Feeds.States(), JournalDrop: d.Journal.DroppedCount()}
 	for _, p := range d.Guard.Protected() {
 		s.Protected = append(s.Protected, p.String())
 	}

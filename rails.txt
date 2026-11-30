@@ -20,6 +20,14 @@ TestUnblockGraceHolds
 TestBoundedMemory
 TestSlowRampCannotPoisonBaseline
 TestRulesetShape
+TestOverlappingBlocksAreKeptIndependently
+FuzzVerdictSetsKeepEveryBlock
+TestEverythingAfwInstallsLapses
+TestSetupRestoresBlocksAfterTheTableVanished
+TestTrustNeedsARealSpreadAndRealUse
+TestTrustTableCannotBeWipedFromOneRange
+TestForgedNoiseCannotEraseProvenEvidence
+TestAdminIsFoundFromLiveSSHSessions
 
 # Holding a device and locking a port are the owner's, and cannot hurt the owner
 TestDeviceDistrustIsStickyAndAfwNeverHoldsByItself
@@ -33,6 +41,8 @@ TestHoldNeedsOneKnownMachine
 TestTrustFollowsHardwareNotAddress
 TestContainAllowsOnlyDestinationsFromBeforeTheFlag
 TestHoldAndLockScriptsTakeOnlyCleanValues
+TestForgedFlagsCannotEvictRealDevices
+TestBusyInsideDeviceIsOnlyWatched
 
 # Untrusted inputs: feeds, peers, the model
 TestSanitizeStripsLANAndProtected
@@ -48,6 +58,13 @@ TestCompromisedAdviserIsBounded
 TestAdviserCannotTouchTrustedOrMalformed
 TestAdviserDoorHasNoAdminPowers
 TestRedactHidesTheNetworkMapOnly
+TestEachPeerIsBoundToItsOwnKey
+TestSlowPeerDoesNotHoldUpOthers
+TestPeerIDsCannotOverwriteOurNodes
+TestBriefingIsNoOracleForTheInsideNetwork
+TestBriefingsAreRateLimited
+TestAdviserSuspensionSurvivesRestart
+TestFeedShrinkageAndStalenessAreReported
 TestPortInUseIsSkippedNotStolen
 TestCapsBoundResources
 TestInterfaceAccessRules
@@ -75,6 +92,7 @@ TestBreakGlassHoldSurvivesClockStepBack
 TestIPv6OnlyNetworkAndClockStepForContain
 TestHugeNeighbourTableStaysBounded
 TestGraphMemoryIsBoundedByItsNodeCap
+TestGraphStaysBoundedWhenSourcesOutnumberItsCap
 FuzzEngine
 TestBrokenNFTIsSurvived
 TestMissingNFTFailsOpenAtStart
@@ -86,6 +104,7 @@ TestDecoyTouchDropsImmediately
 TestKillChainIsLinkedAndEscalated
 TestHarmfulFloodBreaksGlassThenStepsDown
 TestSurgeAloneOnlyElevates
+TestRefusedAttackerIsRetriedWhenBudgetRefills
 
 # Records and reproducibility
 TestExamplesMatchSchemaAndGo
@@ -95,6 +114,7 @@ TestRailscheckCatchesEveryWayToFakeGreen
 TestTruncatedRecordDoesNotSwallowTheNextOne
 TestFullDiskIsSurvived
 TestLoadSkipsOverlongLines
+TestInterfaceListsOnlyWhatWasApplied
 
 # Real kernel (these skip silently without nftables, which railscheck forbids)
 TestLabEnforcerPrimitives
@@ -108,3 +128,6 @@ TestLabDeviceHoldsFollowHardware
 TestLabCompromisedDeviceIsFlaggedThenHeldByTheOwner
 TestLabPortLockKeepsOwnerInAndRemovesItself
 TestLabMixedFamiliesAndVanishingTable
+TestLabOverlappingBlocksKeepTheirLifetimes
+TestLabNothingAfwLeavesOutlivesIt
+TestLabTableIsPutBackAfterFlushRuleset

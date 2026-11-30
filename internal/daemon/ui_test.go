@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"io/fs"
@@ -9,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xipzer/agentic-firewall/internal/afp"
 	"github.com/Xipzer/agentic-firewall/internal/config"
@@ -259,6 +261,38 @@ func TestInterfaceKeepsItsOwnLook(t *testing.T) {
 		}
 		if inRoot && strings.TrimSpace(line) == "}" {
 			inRoot = false
+		}
+	}
+}
+
+// The interface lists only what afw actually applied. A proposal the guard
+// refused or capped is not a block: not an attacker the budget turned away,
+// not an inside device (afw never blocks one), and not a protected address.
+func TestInterfaceListsOnlyWhatWasApplied(t *testing.T) {
+	r, _ := newRig(t)
+	r.budget(1)
+	r.d.peer(peerVerdict("1.1.1.1", afp.ActionDrop, 0.95))
+	r.decoy("192.168.1.77")
+	r.twoBruteForcers("103.77.1.9", "103.77.1.10", 20*time.Second)
+	got := map[string]afp.Action{}
+	for _, x := range r.d.uiState(context.Background(), false).Restricted {
+		got[x.Subject] = x.Action
+	}
+	applied := 0
+	for _, ip := range []string{"103.77.1.9", "103.77.1.10"} {
+		if r.action(ip) != got[ip] {
+			t.Errorf("%s: interface says %q, kernel has %q", ip, got[ip], r.action(ip))
+		}
+		if r.action(ip) != "" {
+			applied++
+		}
+	}
+	if applied != 1 {
+		t.Fatalf("want exactly one brute forcer blocked within the budget, got %d (%v)", applied, got)
+	}
+	for _, ip := range []string{"1.1.1.1", "192.168.1.77"} {
+		if a, ok := got[ip]; ok {
+			t.Errorf("interface lists %s as %s, which the guard refused", ip, a)
 		}
 	}
 }

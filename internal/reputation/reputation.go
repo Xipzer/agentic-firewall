@@ -204,7 +204,18 @@ type FeedState struct {
 	Unparsed int       `json:"unparsed"`
 	Failures int       `json:"failures,omitempty"`
 	NextTry  time.Time `json:"next_try,omitempty"`
+	// Changed is when the list's contents last changed.
+	Changed time.Time `json:"changed,omitzero"`
+	// Refused is the last refresh the guards turned down (shrinking by more
+	// than half, or changing too much at once), until one is accepted.
+	Refused   string    `json:"refused,omitempty"`
+	RefusedAt time.Time `json:"refused_at,omitzero"`
+	// Stale is set once the contents have not changed for stale_after.
+	Stale string `json:"stale,omitempty"`
 }
+
+// DefaultStaleAfter is how long a feed may go unchanged before it is flagged.
+const DefaultStaleAfter = 7 * 24 * time.Hour
 
 // Manager owns all feeds. Lookup is safe to call concurrently with Refresh.
 type Manager struct {
@@ -219,11 +230,12 @@ type Manager struct {
 	table     atomic.Pointer[Table]
 	benign    atomic.Pointer[Table]
 	protected func() []netip.Prefix
+	now       func() time.Time
 }
 
 func NewManager(feeds []config.Feed, stateDir string, min4, min6 int, protected func() []netip.Prefix) *Manager {
 	m := &Manager{feeds: feeds, dir: filepath.Join(stateDir, "feeds"), client: &http.Client{Timeout: 45 * time.Second},
-		min4: min4, min6: min6, current: map[string][]netip.Prefix{}, state: map[string]*FeedState{}, protected: protected}
+		min4: min4, min6: min6, current: map[string][]netip.Prefix{}, state: map[string]*FeedState{}, protected: protected, now: time.Now}
 	m.table.Store(NewTable())
 	m.benign.Store(NewTable())
 	return m
@@ -270,9 +282,15 @@ func (m *Manager) LoadCache() {
 		ps, _ := Parse(strings.NewReader(string(b)), 0)
 		ps, _ = Sanitize(ps, m.protected(), m.min4, m.min6)
 		st, _ := os.Stat(filepath.Join(m.dir, f.Name+".txt"))
+		changed := st.ModTime()
+		if _, rest, ok := strings.Cut(string(b[:min(len(b), 512)]), "\n# changed "); ok {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(strings.SplitN(rest, "\n", 2)[0])); err == nil {
+				changed = t
+			}
+		}
 		m.mu.Lock()
 		m.current[f.Name] = ps
-		m.state[f.Name] = &FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: st.ModTime()}
+		m.state[f.Name] = &FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: st.ModTime(), Changed: changed}
 		m.mu.Unlock()
 	}
 	m.rebuild()
@@ -285,7 +303,7 @@ func (m *Manager) fetch(ctx context.Context, f config.Feed) ([]byte, error) {
 	if !strings.HasPrefix(f.URL, "https://") {
 		return nil, errors.New("feeds must use https:// or file://")
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.URL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.URLAt(m.now()), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -306,8 +324,9 @@ func (m *Manager) fetch(ctx context.Context, f config.Feed) ([]byte, error) {
 }
 
 // Refresh fetches one feed. It keeps the previous copy when the new one is
-// empty or changes too much at once.
+// empty, shrinks to under half its size, or changes too much at once.
 func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
+	now := m.now()
 	body, err := m.fetch(ctx, f)
 	m.mu.Lock()
 	st := m.state[f.Name]
@@ -326,9 +345,9 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 			backoff = r
 		}
 		if st.Updated.IsZero() {
-			st.Updated = time.Now()
+			st.Updated = now
 		}
-		st.NextTry = time.Now().Add(backoff)
+		st.NextTry = now.Add(backoff)
 		m.mu.Unlock()
 		return fmt.Errorf("feed %s: %w", f.Name, err)
 	}
@@ -347,14 +366,29 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 	if maxChange == 0 {
 		maxChange = 0.5
 	}
+	refuse := func(why string) error {
+		m.mu.Lock()
+		st.Refused, st.RefusedAt = why, now
+		m.mu.Unlock()
+		return fail(errors.New("refused: " + why))
+	}
 	if len(prev) >= 100 {
-		if c := changeRatio(prev, ps); c > maxChange {
-			return fail(fmt.Errorf("refused: %.0f%% of entries changed at once (limit %.0f%%)", c*100, maxChange*100))
+		// A list that keeps updating while quietly shrinking (an upstream
+		// that changed its default window) loses protection without failing.
+		if len(ps)*2 < len(prev) {
+			return refuse(fmt.Sprintf("the list shrank from %d to %d entries; the last good copy stays in use", len(prev), len(ps)))
 		}
+		if c := changeRatio(prev, ps); c > maxChange {
+			return refuse(fmt.Sprintf("%.0f%% of entries changed at once (limit %.0f%%)", c*100, maxChange*100))
+		}
+	}
+	changed := st.Changed
+	if changed.IsZero() || len(prev) == 0 || changeRatio(prev, ps) > 0 {
+		changed = now
 	}
 	if err := os.MkdirAll(m.dir, 0o750); err == nil {
 		var b strings.Builder
-		fmt.Fprintf(&b, "# %s fetched %s from %s\n", f.Name, time.Now().UTC().Format(time.RFC3339), f.URL)
+		fmt.Fprintf(&b, "# %s fetched %s from %s\n# changed %s\n", f.Name, now.UTC().Format(time.RFC3339), f.URL, changed.UTC().Format(time.RFC3339))
 		for _, p := range ps {
 			b.WriteString(p.String() + "\n")
 		}
@@ -365,7 +399,7 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 	}
 	m.mu.Lock()
 	m.current[f.Name] = ps
-	*st = FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: time.Now(), Rejects: rej, Unparsed: bad}
+	*st = FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: now, Rejects: rej, Unparsed: bad, Changed: changed}
 	m.mu.Unlock()
 	m.rebuild()
 	return nil
@@ -449,9 +483,18 @@ func (m *Manager) States() []FeedState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []FeedState
+	now := m.now()
 	for _, f := range m.feeds {
 		if st := m.state[f.Name]; st != nil {
-			out = append(out, *st)
+			s := *st
+			after := f.StaleAfter.D()
+			if after <= 0 {
+				after = DefaultStaleAfter
+			}
+			if !s.Changed.IsZero() && now.Sub(s.Changed) >= after {
+				s.Stale = fmt.Sprintf("unchanged for %d days; the upstream may have stopped updating", int(now.Sub(s.Changed).Hours()/24))
+			}
+			out = append(out, s)
 		} else {
 			out = append(out, FeedState{Name: f.Name, Action: f.Action, Error: "not loaded yet"})
 		}

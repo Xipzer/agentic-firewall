@@ -32,7 +32,7 @@ sudo afw mode enforce        # disarms itself in 15 minutes...
 sudo afw confirm             # ...unless you confirm you can still reach the Pi
 ```
 
-Check from a second device that your normal use still works before confirming. Your SSH session's address is protected automatically.
+Check from a second device that your normal use still works before confirming. Your SSH session's address is protected automatically while you are logged in.
 
 ## Decoys
 
@@ -42,7 +42,7 @@ Then look at your own side: `afw doors` lists the ports an outside address has c
 
 ## 3. Gateway, then crosstalk
 
-Set `role: gateway` only once host mode has been quiet. To run both layers, give each node `crosstalk.peers` entries for the other and the same key file (`openssl rand -hex 32`).
+Set `role: gateway` only once host mode has been quiet. To run both layers, give each node a `crosstalk.peers` entry for the other with a `key_file` that only those two nodes hold (`openssl rand -hex 32`). A shared `crosstalk.key_file` still works for peers without their own key, but then any node holding it can sign as any other, and afw warns about it at start.
 
 ## If anything goes wrong
 
@@ -51,7 +51,7 @@ sudo afw unblock 203.0.113.7     # lift one subject, and leave it alone for an h
 sudo afw panic                    # remove every afw rule immediately
 ```
 
-Every block also expires on its own (10 minutes on a first offence). Stopping the service leaves only those timed entries, which lapse.
+Every block also expires on its own (10 minutes on a first offence). Stopping the service leaves only timed entries, which lapse: blocks within their own time, reputation lists within 2 hours, and break-glass is switched off as afw stops (or within 2 minutes if afw was killed). If an nftables reload or `flush ruleset` removes afw's table while it runs, afw puts it back within 30 seconds.
 
 ## Tuning on your own traffic
 

@@ -155,8 +155,15 @@ func labSetup(t *testing.T) string {
 	return nft
 }
 
+// nftList lists a set. For a verdict set it lists the single-source set
+// beside it too, so a test can ask "is this source dropped" in one place.
 func nftList(t *testing.T, nft, set string) string {
 	out, _ := exec.Command(nft, "list", "set", "inet", "afw", set).CombinedOutput()
+	switch set {
+	case "drop4", "drop6", "thr4", "thr6":
+		hosts, _ := exec.Command(nft, "list", "set", "inet", "afw", set+"h").CombinedOutput()
+		out = append(out, hosts...)
+	}
 	return string(out)
 }
 
@@ -218,7 +225,8 @@ func TestLabEnforcerPrimitives(t *testing.T) {
 	if err := n.Apply(ctx, []enforce.Entry{{Prefix: netip.MustParsePrefix("45.9.20.0/24"), Action: afp.ActionDrop, TTL: 2 * time.Hour}}); err != nil {
 		t.Fatalf("refresh: %v", err)
 	}
-	if s := nftList(t, nft, "drop4"); !strings.Contains(s, "45.9.20.0/24") || strings.Contains(s, "45.9.20.7 ") {
+	// The host keeps its own entry beside the range around it.
+	if s := nftList(t, nft, "drop4"); !strings.Contains(s, "45.9.20.0/24") || !strings.Contains(s, scanner) {
 		t.Fatalf("drop4:\n%s", s)
 	}
 	// Restart keeps live entries.
@@ -243,7 +251,7 @@ func TestLabEnforcerPrimitives(t *testing.T) {
 	if err := n.ReplaceReputation(ctx, enforce.Reputation{DropIn: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24"), netip.MustParsePrefix("2a06:1280::/29")}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := n.Remove(ctx, []netip.Prefix{netip.MustParsePrefix("45.9.20.0/24")}); err != nil {
+	if err := n.Remove(ctx, []netip.Prefix{netip.MustParsePrefix("45.9.20.0/24"), host}); err != nil {
 		t.Fatal(err)
 	}
 	if s := nftList(t, nft, "drop4"); strings.Contains(s, "45.9.20") {
@@ -919,5 +927,97 @@ func TestLabMixedFamiliesAndVanishingTable(t *testing.T) {
 	}
 	if err := n.Setup(ctx, prot, false); err != nil {
 		t.Fatalf("setup after the table vanished: %v", err)
+	}
+}
+
+// A host block and a shorter block on the range around it are separate
+// decisions in the real kernel: the host keeps its own lifetime, a host
+// under a range is still written, and lifting one leaves the other.
+func TestLabOverlappingBlocksKeepTheirLifetimes(t *testing.T) {
+	nft := labSetup(t)
+	n := enforce.NewNFT(nft, "afw", 7, 1000, "5/second")
+	ctx := context.Background()
+	if err := n.Setup(ctx, nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer n.Teardown(ctx)
+	apply := func(p string, a afp.Action, ttl time.Duration) {
+		t.Helper()
+		if err := n.Apply(ctx, []enforce.Entry{{Prefix: netip.MustParsePrefix(p), Action: a, TTL: ttl}}); err != nil {
+			t.Fatalf("%s: %v", p, err)
+		}
+	}
+	apply(scanner+"/32", afp.ActionDrop, 24*time.Hour)
+	apply("45.9.20.0/24", afp.ActionDrop, 2*time.Second)
+	apply("45.9.20.9/32", afp.ActionDrop, time.Hour)
+	apply("5.6.7.0/24", afp.ActionDrop, 24*time.Hour) // a local range inside a peer's wider one
+	apply("5.6.0.0/16", afp.ActionDrop, time.Hour)
+	apply("2a0e:1:0:7::/64", afp.ActionDrop, 24*time.Hour)
+	apply("2a0e:1::/48", afp.ActionDrop, 2*time.Second)
+	if s := nftList(t, nft, "drop4"); !strings.Contains(s, scanner) || !strings.Contains(s, "45.9.20.9") || !strings.Contains(s, "45.9.20.0/24") || !strings.Contains(s, "5.6.7.0/24") {
+		t.Fatalf("drop4:\n%s", s)
+	}
+	time.Sleep(3 * time.Second)
+	s := nftList(t, nft, "drop4") + nftList(t, nft, "drop6")
+	if strings.Contains(s, "45.9.20.0/24") || !strings.Contains(s, scanner) || !strings.Contains(s, "2a0e:1:0:7::/64") || strings.Contains(s, "2a0e:1::/48") {
+		t.Fatalf("the short range blocks should have lapsed and the host blocks stayed:\n%s", s)
+	}
+	if err := n.Remove(ctx, []netip.Prefix{netip.MustParsePrefix("5.6.0.0/16"), netip.MustParsePrefix(scanner + "/32")}); err != nil {
+		t.Fatal(err)
+	}
+	if s := nftList(t, nft, "drop4"); strings.Contains(s, scanner) || !strings.Contains(s, "5.6.7.0/24") || strings.Contains(s, "5.6.0.0") || !strings.Contains(s, "45.9.20.9") {
+		t.Fatalf("lifting a host and a wide range removed the wrong things:\n%s", s)
+	}
+}
+
+// With on_exit: keep, stopping afw leaves only entries that lapse by
+// themselves: the break-glass lane goes at once, and reputation entries
+// carry a timeout.
+func TestLabNothingAfwLeavesOutlivesIt(t *testing.T) {
+	nft := labSetup(t)
+	l := startLab(t, nft, "enforce", func(c *config.Config) { c.NFT.OnExit = "keep" })
+	defer exec.Command(nft, "delete", "table", "inet", "afw").Run()
+	ctx := context.Background()
+	if err := l.d.Enforcer.ReplaceReputation(ctx, enforce.Reputation{DropIn: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24")}}); err != nil {
+		t.Fatal(err)
+	}
+	if s := nftList(t, nft, "repin4"); !strings.Contains(s, "198.18.0.0/24") || !strings.Contains(s, "expires") {
+		t.Fatalf("reputation entry without a timeout:\n%s", s)
+	}
+	if lvl := l.d.SetBreakGlass(ctx, true); lvl != "breakglass" {
+		t.Fatalf("break-glass: %s", lvl)
+	}
+	if s := nftList(t, nft, "bgon"); !strings.Contains(s, "tcp") || !strings.Contains(s, "expires") {
+		t.Fatalf("break-glass switch without a timeout:\n%s", s)
+	}
+	l.cancel()
+	<-l.done
+	l.done <- nil // for the cleanup
+	out, _ := exec.Command(nft, "list", "chain", "inet", "afw", "breakglass").CombinedOutput()
+	if s := nftList(t, nft, "bgon"); strings.Contains(s, "tcp") || strings.Contains(string(out), "limit rate") {
+		t.Fatalf("the break-glass lane outlived afw:\n%s\n%s", s, out)
+	}
+}
+
+// If an nftables reload or `flush ruleset` removes afw's table, afw puts it
+// back with the blocks it had in place.
+func TestLabTableIsPutBackAfterFlushRuleset(t *testing.T) {
+	nft := labSetup(t)
+	listen(t, target+":22")
+	old := tableCheckEvery
+	tableCheckEvery = 200 * time.Millisecond
+	t.Cleanup(func() { tableCheckEvery = old })
+	l := startLab(t, nft, "enforce")
+	if err := l.d.Enforcer.Apply(context.Background(), []enforce.Entry{{Prefix: netip.MustParsePrefix(bruteSrc + "/32"), Action: afp.ActionDrop, TTL: time.Hour}}); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command(nft, "flush", "ruleset").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	eventually(t, "the table to come back with its block", 5*time.Second, func() bool {
+		return strings.Contains(nftList(t, nft, "drop4"), bruteSrc)
+	})
+	if err := dial(bruteSrc, target+":22", 600*time.Millisecond); err == nil {
+		t.Fatal("the restored block does not drop")
 	}
 }

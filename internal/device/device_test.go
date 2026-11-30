@@ -152,3 +152,41 @@ func TestNeighbourParsers(t *testing.T) {
 		}
 	}
 }
+
+// Anyone on the network can send attempts carrying made-up inside
+// addresses. Evidence that can be forged that way may put an address on
+// watch, but a flood of it must never push real devices, and the history
+// "contain" depends on, out of the register.
+func TestForgedFlagsCannotEvictRealDevices(t *testing.T) {
+	r := New()
+	r.Neighbours([]Neighbour{{cam, camM}}, t0)
+	r.Peer(cam, netip.MustParseAddr("93.184.215.1"), t0)
+	for i := 1; i < MaxDevices/2; i++ {
+		r.Peer(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}), netip.MustParseAddr("93.184.215.2"), t0.Add(time.Minute))
+	}
+	for i := 0; i < 2*MaxDevices; i++ {
+		r.Flag(netip.AddrFrom4([4]byte{10, 9, byte(i >> 8), byte(i)}), "lateral.scan", "tried many ports", false, t0.Add(time.Hour))
+	}
+	if len(r.devs) > MaxDevices {
+		t.Fatalf("register holds %d devices", len(r.devs))
+	}
+	d := r.Get(cam.String())
+	if d == nil || len(d.UsualPeers()) != 1 {
+		t.Fatalf("a flood of forged flags evicted a real device: %+v", d)
+	}
+	for i := 1; i < MaxDevices/2; i++ {
+		if r.Get(netip.AddrFrom4([4]byte{10, 1, byte(i >> 8), byte(i)}).String()) == nil {
+			t.Fatalf("real device %d evicted by forged flags", i)
+		}
+	}
+	// A real device arriving later still gets a record, in place of a forged one.
+	late := netip.MustParseAddr("10.2.0.1")
+	r.Peer(late, netip.MustParseAddr("93.184.215.3"), t0.Add(2*time.Hour))
+	if r.Get(late.String()) == nil {
+		t.Fatal("a real device found no room")
+	}
+	// Proof still makes a record, and a completed connection confirms one.
+	if d, _ := r.Flag(netip.MustParseAddr("10.3.0.1"), "lateral.decoy", "touched a decoy", true, t0.Add(3*time.Hour)); d == nil || d.State != Untrusted {
+		t.Fatalf("proven flag: %+v", d)
+	}
+}

@@ -342,9 +342,9 @@ func (d *Daemon) uiState(ctx context.Context, readOnly bool) uiState {
 				Detail: fmt.Sprintf("%d events were not examined. Nothing was blocked wrongly, but something may have been missed.", st["overflow"]), Do: "open-system"})
 		}
 	}
-	if d.Journal.Dropped > 0 {
+	if dropped := d.Journal.DroppedCount(); dropped > 0 {
 		add(Attention{Level: "check", Title: "Some log lines were dropped",
-			Detail: fmt.Sprintf("%d lines were not written, to protect the disk from a flood of logging.", d.Journal.Dropped), Do: "open-system"})
+			Detail: fmt.Sprintf("%d lines were not written, to protect the disk from a flood of logging.", dropped), Do: "open-system"})
 	}
 	return s
 }

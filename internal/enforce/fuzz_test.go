@@ -12,8 +12,8 @@ import (
 )
 
 var (
-	addLine = regexp.MustCompile(`^add element inet afw (drop|thr)(4|6) \{ ([0-9a-f:.]+(/[0-9]+)?) timeout [0-9]+s \}$`)
-	delLine = regexp.MustCompile(`^delete element inet afw (drop|thr)(4|6) \{ ([0-9a-f:.]+(/[0-9]+)?) \}$`)
+	addLine = regexp.MustCompile(`^add element inet afw (drop|thr)(4|6)h? \{ ([0-9a-f:.]+(/[0-9]+)?) timeout [0-9]+s \}$`)
+	delLine = regexp.MustCompile(`^delete element inet afw (drop|thr)(4|6)h? \{ ([0-9a-f:.]+(/[0-9]+)?) \}$`)
 	setLine = regexp.MustCompile(`^(flush set inet afw [a-z]+[46]|add element inet afw [a-z]+(4|6) \{ [0-9a-f:./, ]+ \})$`)
 )
 
@@ -49,7 +49,7 @@ func FuzzNFTScripts(f *testing.F) {
 			t.Fatal(err)
 		}
 		_ = n.Remove(context.Background(), ps[:len(ps)/2])
-		*scripts = append(*scripts, n.setScript("repin", ps), n.setScript("lockok", ps))
+		*scripts = append(*scripts, n.setScript("repin", ps, 0), n.setScript("lockok", ps, 0))
 		for _, s := range *scripts {
 			for _, l := range strings.Split(strings.TrimSpace(s), "\n") {
 				if l == "" {
@@ -78,6 +78,52 @@ func FuzzNFTScripts(f *testing.F) {
 			}
 		}
 	})
+}
+
+// However decisions nest, the kernel never gets an overlapping interval or
+// a delete of something it does not hold, and every block that was not
+// lifted still covers its whole range for at least its own lifetime.
+func FuzzVerdictSetsKeepEveryBlock(f *testing.F) {
+	f.Add([]byte("\x00\x2d\x09\x14\x07aaaaaaaaaaaa\x20\x00\x2d\x09\x14\x07aaaaaaaaaaaa\x18\x00\x2d\x09\x00\x00aaaaaaaaaaaa\x10"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		n, _ := fakeNFT()
+		k := &kernel{t: t, now: time.Now(), sets: map[string]map[netip.Prefix]time.Time{}}
+		n.Run, n.Query = k.run, k.query
+		ps := prefixesFrom(b)
+		kept := map[netip.Prefix]time.Time{}
+		for i, p := range ps {
+			ttl := time.Duration(1+int(b[i%len(b)])) * time.Minute
+			if err := n.Apply(context.Background(), []Entry{{Prefix: p, Action: afp.ActionDrop, TTL: ttl}}); err != nil {
+				t.Fatal(err)
+			}
+			if set, q := target(afp.ActionDrop, p); set != "" {
+				kept[q] = k.now.Add(ttl)
+			}
+		}
+		lift := ps[:len(ps)/3]
+		_ = n.Remove(context.Background(), lift)
+		for _, p := range lift {
+			if set, q := target(afp.ActionDrop, p); set != "" {
+				delete(kept, q)
+			}
+		}
+		for p, until := range kept {
+			for _, a := range []netip.Addr{p.Addr(), lastAddr(p)} {
+				if got := k.blocked(a.String()); got.Before(until.Add(-2 * time.Second)) {
+					t.Fatalf("%s (block on %s until +%v) is blocked only until +%v", a, p, until.Sub(k.now), got.Sub(k.now))
+				}
+			}
+		}
+	})
+}
+
+func lastAddr(p netip.Prefix) netip.Addr {
+	b := p.Masked().Addr().AsSlice()
+	for i := p.Bits(); i < len(b)*8; i++ {
+		b[i/8] |= 0x80 >> (i % 8)
+	}
+	a, _ := netip.AddrFromSlice(b)
+	return a
 }
 
 func checkElem(t *testing.T, line, el, fam string) {

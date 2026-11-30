@@ -29,10 +29,10 @@ All of these look identical from our side: the answers can no longer be trusted.
 | Block anything at all | Cannot | Its answer is never executed. It becomes weighted, **unproven** evidence, and unproven evidence can slow a source but never block one |
 | Unblock the attacker | Refused | Only a person can lift an action. The guard refuses `allow` from every non-human tier |
 | Reach the firewall, the off switch, mode changes or keys | No path | It has one door: a socket offering redacted briefings and a proposal form. Admin commands are on a different socket it cannot open |
-| Learn the layout of the network | Mostly not | Briefings replace every internal, local and protected address with a stable pseudonym and drop machine names |
+| Learn the layout of the network | Mostly not | Briefings replace every internal, local and protected address with a stable pseudonym and drop machine names. Asking about an inside or protected address (or one of its ports) gets the same "nothing matches" whether afw knows it or not, so probing address by address maps nothing |
 | Plant instructions for the next model (memory poisoning) | No effect | Its words are stored clipped and escaped in a record that briefings never include. Verdicts and explanations use afw's own wording |
 | Spread through crosstalk to other nodes | Cannot | Decisions that exist only because of adviser evidence are never published to peers |
-| Flood us with proposals or run up cost | Capped | Hourly proposal limit; incidents queued for the model are rationed per hour and day |
+| Flood us with proposals or run up cost | Capped | Hourly proposal limit; at most 30 briefings a minute; incidents queued for the model are rationed per hour and day |
 | Go silent | Nothing happens | The fast tier and every rail work with no adviser at all (the lab tests run that way) |
 
 **Worst case, measured in the test `TestCompromisedAdviserIsBounded`:** a source the firewall was already watching gets its new inbound connections rate-limited. By repeating itself the adviser can keep that up only while the firewall's own flag is fresh, so it lapses within about an hour and a half of the source last doing something suspicious. Replies to our own traffic are never affected.
@@ -44,6 +44,8 @@ Some answers no honest adviser would give: asking to lift a block, naming a prot
 1. suspends the adviser,
 2. undoes everything it influenced,
 3. sends a critical alert to a person, who runs `afw analyst resume` after checking.
+
+The suspension and the strikes are kept in `adviser.json` in the state directory, so restarting afw (which an attacker might cause with a crash) does not lift them. An unreadable file keeps the adviser suspended.
 
 ## What is left
 

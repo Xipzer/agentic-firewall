@@ -138,6 +138,7 @@ func (d *Daemon) Init() error {
 	d.internal = internal
 	d.local = local
 	d.adv = newAdviser()
+	d.loadAdviser()
 	bg := d.Cfg.BreakGlass
 	pc := posture.DefaultConfig()
 	pc.Auto, pc.MinRate, pc.Surge, pc.AbsRate, pc.FailRatio = bg.Auto, bg.MinRate, bg.Surge, bg.AbsRate, bg.FailRatio
@@ -185,11 +186,14 @@ func (d *Daemon) Init() error {
 		d.Enforcer = n
 	}
 	if d.Bus == nil && len(d.Cfg.Crosstalk.Peers) > 0 {
-		key, err := crosstalk.LoadKey(d.Cfg.Crosstalk.KeyFile)
+		keys, err := crosstalk.LoadKeys(d.Cfg.Crosstalk)
 		if err != nil {
 			return fmt.Errorf("crosstalk: %w", err)
 		}
-		d.Bus = crosstalk.New(d.Cfg.Node, key, d.Cfg.Crosstalk)
+		if old := keys.Shared(); len(old) > 0 {
+			d.Log.Warn("crosstalk peers still use the shared key, so any node holding it can sign as them; give each its own key_file", "peers", old)
+		}
+		d.Bus = crosstalk.NewKeyed(d.Cfg.Node, keys, d.Cfg.Crosstalk)
 	}
 	d.Log.Info("protected subjects", "count", len(prot), "list", prot)
 	return nil
@@ -219,6 +223,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	start(func() { d.feedLoop(ctx) })
 	start(func() { d.housekeeping(ctx) })
 	start(func() { d.neighbourLoop(ctx) })
+	start(func() { d.tableWatch(ctx) })
 	if d.Tarpit != nil {
 		start(func() { d.Tarpit.Run(ctx) })
 	}
@@ -258,6 +263,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	close(d.done)
 	if d.Cfg.NFT.OnExit == "teardown" && !d.panicked {
 		return d.Enforcer.Teardown(context.Background())
+	}
+	if d.enforcing() && !d.panicked {
+		// Kept verdicts lapse on their own; the emergency lane goes now.
+		_ = d.Enforcer.BreakGlass(context.Background(), nil)
 	}
 	return nil
 }
@@ -360,6 +369,7 @@ func (d *Daemon) tick(ctx context.Context, now time.Time) {
 	}
 	if d.ticks%120 == 0 && d.enforcing() {
 		_ = d.Enforcer.SetTrusted(ctx, d.Engine.Trusted(now))
+		d.renewBreakGlass(ctx, now)
 	}
 	for _, dec := range d.Engine.Tick(now) {
 		d.decide(dec, now)
@@ -390,14 +400,18 @@ func (d *Daemon) decide(dec fast.Decision, now time.Time) *afp.Verdict {
 		d.Ledger.Classified(assetOf(dec), v.Class, now)
 	}
 	d.flagDevice(dec, now)
+	// The guard's outcome, not the proposal, is what the engine remembers.
+	admitted, retry := v.Action, out.BudgetExhausted
 	if out.Enforce && (v.Action == afp.ActionDrop || v.Action == afp.ActionThrottle) {
 		ttl, _ := afp.ParseTTL(v.TTL)
 		select {
 		case d.applyCh <- enforce.Entry{Prefix: out.Prefix, Action: v.Action, TTL: ttl}:
 		default:
 			d.Log.Warn("enforcer queue full; verdict logged but not applied", "subject", v.Subject.Value)
+			admitted, retry = afp.ActionObserve, true
 		}
 	}
+	d.Engine.Settle(dec.Subject, admitted, retry, now)
 	if d.Bus != nil && !dec.PeerDerived && (v.Action.Severity() >= afp.ActionThrottle.Severity() || dec.Internal) {
 		d.Bus.Publish(v)
 	}
@@ -507,6 +521,7 @@ func (d *Daemon) pushReputation(ctx context.Context) {
 func (d *Daemon) feedLoop(ctx context.Context) {
 	t := time.NewTicker(time.Minute)
 	defer t.Stop()
+	pushed := d.Now()
 	for {
 		changed := false
 		for _, f := range d.Feeds.Due(d.Now()) {
@@ -516,8 +531,9 @@ func (d *Daemon) feedLoop(ctx context.Context) {
 				changed = true
 			}
 		}
-		if changed {
+		if changed || d.Now().Sub(pushed) >= reputationRenew {
 			d.pushReputation(ctx)
+			pushed = d.Now()
 		}
 		select {
 		case <-ctx.Done():

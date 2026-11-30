@@ -19,7 +19,7 @@ mode: shadow
 probation: 15m
 
 # Never acted on by any agent. Own addresses, default gateways, DNS resolvers
-# and the SSH client that started afw are added automatically
+# and everyone logged in over SSH are added automatically
 # (auto_protect: false turns that off).
 protected:
   - 192.168.1.1        # router
@@ -137,7 +137,11 @@ analyst:
 
 # Reputation feeds. Chosen and rated in docs/alpha-sources.md (18 Nov 2026).
 # Every entry is sanitised: private, reserved, protected and over-wide ranges
-# are removed, and a refresh that changes over max_change of a list is refused.
+# are removed, and a refresh that changes over max_change of a list, or
+# shrinks it to under half, is refused (the last good copy stays in use).
+# `afw status` shows each feed's last refusal, and "stale" once its contents
+# have not changed for stale_after (default 168h).
+# URLs may name dates: {date} is today and {date-30d} thirty days ago (UTC).
 feeds:
   - name: spamhaus-drop-v4
     url: https://www.spamhaus.org/drop/drop_v4.json
@@ -172,7 +176,7 @@ feeds:
     weight: 0.25
     refresh: 24h
   - name: isc-research-scanners
-    url: https://isc.sans.edu/api/threatcategory/research?json
+    url: https://isc.sans.edu/api/threatcategory/research/{date-30d}/{date}?json   # the bare URL returns only 7 days
     action: benign
     refresh: 24h
   - name: tor-exits
@@ -185,7 +189,7 @@ feeds:
 # behind it). Peers' verdicts become evidence here, never commands.
 crosstalk:
   listen: ""               # e.g. "192.168.1.5:7843" (LAN only)
-  key_file: /etc/afw/crosstalk.key   # openssl rand -hex 32, same on every node
+  key_file: ""             # old mesh-wide key, for peers without their own (see peers below)
   max_skew: 2m
   max_ttl: 1h              # peer-derived actions never last longer
   per_minute: 120
@@ -193,6 +197,7 @@ crosstalk:
   # - node: nas
   #   url: http://192.168.1.20:7843
   #   trust: 0.9            # weight given to this peer's confidence
+  #   key_file: /etc/afw/peers/nas.key   # openssl rand -hex 32; only this node and nas have it
 
 log:
   path: /var/log/afw/afw.jsonl

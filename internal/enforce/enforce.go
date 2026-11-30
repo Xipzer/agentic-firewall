@@ -17,8 +17,8 @@ type Entry struct {
 	TTL    time.Duration
 }
 
-// Reputation holds the feed-derived kernel sets. They have no per-entry
-// timeout; each refresh replaces them atomically.
+// Reputation holds the feed-derived kernel sets. Each load replaces them
+// atomically, and every entry lapses unless loaded again in time.
 type Reputation struct {
 	DropIn, DropOut, ThrottleIn []netip.Prefix
 }
@@ -185,6 +185,13 @@ func (m *Memory) Flush(context.Context) error {
 	clear(m.Expiry)
 	m.Reputation = Reputation{}
 	return nil
+}
+
+// Present reports whether the ruleset is installed.
+func (m *Memory) Present(context.Context) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.Installed, nil
 }
 
 func (m *Memory) Teardown(ctx context.Context) error {

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -136,5 +139,89 @@ func TestEndToEnd(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("verdict never arrived")
+	}
+}
+
+// One dead or slow peer must not hold up verdicts to the others.
+func TestSlowPeerDoesNotHoldUpOthers(t *testing.T) {
+	now := time.Now()
+	stuck := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-stuck }))
+	defer slow.Close()
+	defer close(stuck)
+	recv := New("pc", key, config.Crosstalk{MaxSkew: config.Duration(time.Minute), PerMinute: 1000, Peers: []config.Peer{{Node: "gw", Trust: 0.7}}})
+	fast := httptest.NewServer(recv)
+	defer fast.Close()
+	send := New("gw", key, config.Crosstalk{Peers: []config.Peer{{Node: "nas", URL: slow.URL}, {Node: "pc", URL: fast.URL}}})
+	ctx, cancel := contextWithTimeout(10 * time.Second)
+	defer cancel()
+	go send.Run(ctx)
+	for i := 0; i < 10; i++ {
+		send.Publish(verdict("gw", now))
+	}
+	deadline := time.After(2 * time.Second)
+	for got := 0; got < 10; got++ {
+		select {
+		case <-recv.Inbox:
+		case <-deadline:
+			t.Fatalf("only %d of 10 verdicts reached the healthy peer while another hung", got)
+		}
+	}
+}
+
+// A peer's identity is its key. A node that holds one peer's key, or the
+// old mesh-wide key, cannot pass itself off as a different peer.
+func TestEachPeerIsBoundToItsOwnKey(t *testing.T) {
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	write := func(name, k string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(k+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	kPC, kNAS := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	c := config.Crosstalk{MaxSkew: config.Duration(2 * time.Minute), PerMinute: 100, KeyFile: write("shared", string(key)),
+		Peers: []config.Peer{{Node: "pc", Trust: 0.1, KeyFile: write("pc", kPC)}, {Node: "nas", Trust: 0.95, KeyFile: write("nas", kNAS)},
+			{Node: "old", Trust: 0.5}}}
+	keys, err := LoadKeys(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := keys.Shared(); len(got) != 1 || got[0] != "old" {
+		t.Fatalf("peers still on the shared key: %v", got)
+	}
+	b := NewKeyed("gw", keys, c)
+	b.now = func() time.Time { return now }
+	for _, x := range []struct {
+		as, with string
+		code     int
+	}{
+		{"nas", kPC, http.StatusUnauthorized},         // the camera signing as the NAS
+		{"nas", string(key), http.StatusUnauthorized}, // the old shared key
+		{"nas", kNAS, http.StatusAccepted},
+		{"pc", kPC, http.StatusAccepted},
+		{"old", string(key), http.StatusAccepted}, // not moved yet: still works, with a warning at start
+		{"old", kPC, http.StatusUnauthorized},
+	} {
+		w := httptest.NewRecorder()
+		b.ServeHTTP(w, signed(t, x.as, []byte(x.with), verdict(x.as, now)))
+		if w.Code != x.code {
+			t.Errorf("as %s: code %d, want %d", x.as, w.Code, x.code)
+		}
+	}
+	// Two peers given the same key could sign as each other.
+	c.Peers[1].KeyFile = c.Peers[0].KeyFile
+	if _, err := LoadKeys(c); err == nil {
+		t.Fatal("two peers sharing one key file accepted")
+	}
+	c.Peers[1].KeyFile = c.KeyFile
+	if _, err := LoadKeys(c); err == nil {
+		t.Fatal("a peer key equal to the shared key accepted")
+	}
+	c.KeyFile, c.Peers[1].KeyFile = "", write("nas", kNAS)
+	if _, err := LoadKeys(c); err == nil {
+		t.Fatal("a peer with no key at all accepted")
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/Xipzer/agentic-firewall/internal/enforce"
 	"github.com/Xipzer/agentic-firewall/internal/fast"
 	"github.com/Xipzer/agentic-firewall/internal/graph"
+	"github.com/Xipzer/agentic-firewall/internal/guard"
 	"github.com/Xipzer/agentic-firewall/internal/journal"
 )
 
@@ -292,5 +293,81 @@ func TestIntrusionChainIsEscalatedAsCritical(t *testing.T) {
 	// Exactly one decoy touch was counted, not two.
 	if strings.Contains(out, "completed 2 connections") {
 		t.Error("the payload follow-up was counted as a second touch")
+	}
+}
+
+// twoBruteForcers runs two SSH brute forces side by side for the given time
+// and returns when each first reached the kernel (zero if never).
+func (r *rig) twoBruteForcers(a, b string, d time.Duration) (ta, tb time.Time) {
+	start := r.clock
+	for i := 0; time.Duration(i)*time.Second < d; i++ {
+		at := start.Add(time.Duration(i) * time.Second)
+		for j, src := range []string{a, b} {
+			sp := fmt.Sprintf("%s:%d", src, 20000+i*2+j)
+			r.ev(at, fast.KindNew, sp, "192.168.1.2:22")
+			r.ev(at.Add(40*time.Millisecond), fast.KindEstablished, sp, "192.168.1.2:22")
+			r.ev(at.Add(900*time.Millisecond), fast.KindEnd, sp, "192.168.1.2:22")
+		}
+		if ta.IsZero() && r.action(a) != "" {
+			ta = r.clock
+		}
+		if tb.IsZero() && r.action(b) != "" {
+			tb = r.clock
+		}
+	}
+	return ta, tb
+}
+
+func (r *rig) budget(perMinute int) {
+	r.d.Guard = guard.New(guard.Config{Protected: r.d.Guard.Protected(), Internal: r.d.internal, InternalMax: afp.ActionObserve,
+		MinPrefix4: 16, MinPrefix6: 32, MaxTTL: map[afp.Tier]time.Duration{afp.TierFast: 24 * time.Hour},
+		PerMinute: perMinute, MaxActive: 100, Mode: "enforce"})
+}
+
+// The guard decides what is done, not the fast tier's proposal. A proven
+// attacker the budget refused is tried again once the budget has refilled,
+// instead of being remembered as blocked and left free for minutes.
+func TestRefusedAttackerIsRetriedWhenBudgetRefills(t *testing.T) {
+	r, _ := newRig(t)
+	r.budget(1)
+	ta, tb := r.twoBruteForcers("103.77.1.9", "103.77.1.10", 3*time.Minute)
+	if ta.IsZero() && tb.IsZero() {
+		t.Fatal("neither brute forcer was blocked")
+	}
+	if ta.IsZero() || !tb.IsZero() && tb.Before(ta) {
+		ta, tb = tb, ta
+	}
+	if tb.IsZero() {
+		t.Fatal("the refused brute forcer never reached the kernel, though the budget refilled")
+	}
+	if tb.Sub(ta) > 90*time.Second {
+		t.Fatalf("the refused brute forcer reached the kernel %v after the first (budget 1 a minute)", tb.Sub(ta))
+	}
+	if r.d.Guard.ExhaustedCount() == 0 {
+		t.Fatal("the budget was never exhausted, so this tested nothing")
+	}
+}
+
+// Status is read by the admin socket while the event loop is deciding.
+func TestStatusHasNoDataRace(t *testing.T) {
+	d, _, _ := newTestDaemon(t, "enforce")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			v := &afp.Verdict{Envelope: afp.NewEnvelope(afp.TypeVerdict, afp.Source{Tier: afp.TierFast, Agent: "a"}),
+				Subject: afp.Subject{Kind: afp.SubjectHost, Value: netip.AddrFrom4([4]byte{103, 77, byte(i >> 8), byte(i)}).String()},
+				Action:  afp.ActionDrop, TTL: "10m", Reason: "r", Confidence: 1}
+			d.Guard.Check(v, time.Now())
+			d.Journal.Write(v)
+		}
+	}()
+	for {
+		_ = d.Status(context.Background())
+		select {
+		case <-done:
+			return
+		default:
+		}
 	}
 }

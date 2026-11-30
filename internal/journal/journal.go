@@ -31,6 +31,9 @@ type Journal struct {
 	inSec  int
 }
 
+// DroppedCount is Dropped, safe to read while others write.
+func (j *Journal) DroppedCount() uint64 { j.mu.Lock(); defer j.mu.Unlock(); return j.Dropped }
+
 func Open(path string, maxMB, keep int) (*Journal, error) {
 	j := &Journal{path: path, max: int64(maxMB) << 20, keep: keep, burst: 2000}
 	if path == "-" {

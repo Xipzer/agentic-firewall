@@ -10,6 +10,8 @@ import (
 	"os"
 	"reflect"
 	"regexp"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -193,6 +195,24 @@ type Feed struct {
 	// MaxChange rejects a refresh that changes more than this fraction of
 	// entries at once, a guard against a poisoned or broken upstream.
 	MaxChange float64 `yaml:"max_change"`
+	// StaleAfter flags the feed in `afw status` once its contents have not
+	// changed for this long (default 168h): the upstream may have stopped.
+	StaleAfter Duration `yaml:"stale_after"`
+}
+
+var urlDate = regexp.MustCompile(`\{date(?:-([0-9]{1,4})d)?\}`)
+
+// URLAt fills in the date placeholders of a feed URL: {date} is today and
+// {date-30d} thirty days ago, both UTC and YYYY-MM-DD. Some feeds return
+// only a short window unless asked for a longer one.
+func (f Feed) URLAt(now time.Time) string {
+	return urlDate.ReplaceAllStringFunc(f.URL, func(m string) string {
+		days := 0
+		if sub := urlDate.FindStringSubmatch(m); sub[1] != "" {
+			days, _ = strconv.Atoi(sub[1])
+		}
+		return now.UTC().AddDate(0, 0, -days).Format("2006-01-02")
+	})
 }
 
 type Crosstalk struct {
@@ -208,6 +228,9 @@ type Peer struct {
 	Node  string  `yaml:"node"`
 	URL   string  `yaml:"url"`
 	Trust float64 `yaml:"trust"`
+	// KeyFile is the key this node and that peer share, and no one else.
+	// Without it the peer uses crosstalk.key_file, which every node holds.
+	KeyFile string `yaml:"key_file"`
 }
 
 type Log struct {
@@ -432,6 +455,12 @@ func (c *Config) Validate() error {
 		if f.Name == "" || f.URL == "" {
 			errs = append(errs, errors.New("feed needs name and url"))
 		}
+		if u := f.URLAt(time.Time{}); strings.ContainsAny(u, "{}") {
+			errs = append(errs, fmt.Errorf("feed %s: unknown placeholder in url; only {date} and {date-Nd} are filled in", f.Name))
+		}
+		if f.StaleAfter < 0 {
+			errs = append(errs, fmt.Errorf("feed %s: stale_after must not be negative", f.Name))
+		}
 		switch f.Action {
 		case "drop", "throttle", "observe", "benign":
 		default:
@@ -451,8 +480,10 @@ func (c *Config) Validate() error {
 			errs = append(errs, fmt.Errorf("peer %s trust out of [0,1]", peer.Node))
 		}
 	}
-	if len(c.Crosstalk.Peers) > 0 && c.Crosstalk.KeyFile == "" {
-		errs = append(errs, errors.New("crosstalk peers need key_file"))
+	for _, peer := range c.Crosstalk.Peers {
+		if peer.KeyFile == "" && c.Crosstalk.KeyFile == "" {
+			errs = append(errs, fmt.Errorf("crosstalk peer %s needs a key_file (its own, or crosstalk.key_file)", peer.Node))
+		}
 	}
 	if x := c.Crosstalk; len(x.Peers) > 0 && (x.PerMinute < 1 || x.MaxSkew <= 0 || x.MaxTTL <= 0 || x.MaxTTL.D() > 24*time.Hour) {
 		errs = append(errs, errors.New("crosstalk: need per_minute >= 1, max_skew > 0 and 0 < max_ttl <= 24h; zero would switch the limit off"))

@@ -290,3 +290,90 @@ func TestAdviserDoorHasNoAdminPowers(t *testing.T) {
 		}
 	}
 }
+
+// Whether a briefing exists must not tell the adviser which inside or
+// protected addresses afw knows about: asking about them always gets the
+// same "nothing matches" as asking about an address nobody has seen.
+func TestBriefingIsNoOracleForTheInsideNetwork(t *testing.T) {
+	r, _ := newRig(t)
+	r.session(camera+":40000", "192.168.1.2:22")
+	r.decoy(camera)
+	r.smallScan("45.9.20.7")
+	if _, ok := r.d.Graph.Resolve(camera); !ok {
+		t.Fatal("setup: the camera should be in the graph")
+	}
+	for _, q := range []string{camera, "192.168.1.78", "subject:" + camera, "asset:192.168.1.2:22/tcp", "192.168.1.2:22/tcp", "1.1.1.1", "::ffff:" + camera} {
+		if text, ok := r.d.Briefing(q); ok || text != "" {
+			t.Errorf("briefing for hidden %q exists (%d bytes)", q, len(text))
+		}
+	}
+	if _, ok := r.d.Briefing("45.9.20.7"); !ok {
+		t.Fatal("briefings about outside sources must still work")
+	}
+}
+
+// The adviser's door answers a bounded number of briefings a minute.
+func TestBriefingsAreRateLimited(t *testing.T) {
+	r, _ := newRig(t)
+	r.smallScan("45.9.20.7")
+	sock := filepath.Join(t.TempDir(), "adviser.sock")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = r.d.ServeAdviser(ctx, sock) }()
+	c := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", sock)
+	}}}
+	codes := map[int]int{}
+	for i := 0; i < briefingsPerMinute+20; i++ {
+		resp, err := c.Get("http://afw/briefing?q=45.9.20.7")
+		if err != nil {
+			if i == 0 {
+				time.Sleep(50 * time.Millisecond)
+				i--
+				continue
+			}
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		codes[resp.StatusCode]++
+	}
+	if codes[http.StatusOK] != briefingsPerMinute || codes[http.StatusTooManyRequests] != 20 {
+		t.Fatalf("codes %v", codes)
+	}
+	if !r.d.adv.allowBriefing(r.clock.Add(time.Minute)) {
+		t.Fatal("briefings did not come back after a minute")
+	}
+}
+
+// Only a person lifts a suspension. Restarting afw (which an attacker can
+// cause with a crash) must not.
+func TestAdviserSuspensionSurvivesRestart(t *testing.T) {
+	r, _ := newRig(t)
+	for i := 0; i < strikeLimit; i++ {
+		r.propose("45.9.20.7", "allow", 0.9, "lift it")
+	}
+	if st := r.d.adviserStatus(); st["suspended"] != true {
+		t.Fatalf("setup: %v", st)
+	}
+	restart := func() *Daemon {
+		d := New(r.d.Cfg, quiet)
+		d.discover, d.TableFill, d.Now = r.d.discover, r.d.TableFill, r.d.Now
+		d.Enforcer, d.Journal = enforce.NewMemory(r.d.Now), r.d.Journal
+		if err := d.Init(); err != nil {
+			t.Fatal(err)
+		}
+		return d
+	}
+	d := restart()
+	if st := d.adviserStatus(); st["suspended"] != true || st["strikes"] != strikeLimit {
+		t.Fatalf("a restart lifted the adviser's suspension: %v", st)
+	}
+	b, _ := json.Marshal(Proposal{Subject: "45.9.20.7", Action: "throttle", Confidence: 0.9})
+	if res := d.Propose(context.Background(), b); res.Accepted || !res.Suspended {
+		t.Fatalf("a suspended adviser was heard after a restart: %+v", res)
+	}
+	d.ResumeAdviser()
+	if st := restart().adviserStatus(); st["suspended"] != false || st["strikes"] != 0 {
+		t.Fatalf("a person's resume did not last: %v", st)
+	}
+}

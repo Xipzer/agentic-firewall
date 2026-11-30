@@ -20,10 +20,10 @@ A rail must cap at least one of these so that, for every input an attacker can c
 |---|---|---|---|
 | 1 | **Harm direction.** A verdict built from what a subject *sent us* only limits what that subject can *start*. It never touches connections we start, or replies to them | Getting a shared address (CDN, cloud, CGNAT) blocked to cut us off from services we use | Built: verdict drops match `ct direction original` only. Lab-tested |
 | 2 | **Proof proportional to force.** Evidence that can be forged (SYNs, UDP) can at most throttle new connections, never drop | Spoofing your DNS resolver's address to get it blocked | Built |
-| 3 | **Earned trust.** A source with real sessions on 2+ days is judged on proven evidence only; spoofed packets in its name can at most get it watched | Framing your own phone or a regular client | Built (`Incumbent`), persisted across restarts |
+| 3 | **Earned trust.** A source with 3+ long sessions of real use, the first and last at least 20 hours apart, is judged on proven evidence only; spoofed packets in its name can at most get it watched. Calendar days are not counted, since sessions either side of midnight are minutes apart. Sources still earning trust are capped at 64 per /24 or /48 and are evicted before trusted ones, so one range cannot wipe the table | Framing your own phone or a regular client | Built (`Incumbent`), persisted across restarts |
 | 4 | **Proven evidence only escalates punishment.** Repeat-offender TTL growth needs non-spoofable evidence | Ratcheting a spoofed victim's block up to 24 hours | Built |
 | 5 | **Separate budgets.** Actions on forgeable evidence draw on half the budget and half the active slots; they cannot spend what proven attacks need | Flooding fake scanners to exhaust the budget before the real attack | Built |
-| 6 | **No blind spots on demand.** Login and admin ports get their own sampling budget; conntrack backs up the sampler | Noise floods that blind the sensor during a brute force | Built |
+| 6 | **No blind spots on demand.** Login and admin ports get their own sampling budget; conntrack backs up the sampler; and in memory, sources with proven evidence are only pushed out by other proven sources, never by forgeable noise | Noise floods that blind the sensor, or push a brute forcer out of memory, during a brute force | Built |
 | 7 | **Hard limits nobody can talk past.** Protected subjects, minimum prefix width, TTL caps, the internal-device cap and the global budget apply to every tier, peers and future LLMs included. The guard can only downgrade | Any single confused component taking the network down | Built |
 | 8 | **Distrust inputs about inputs.** Feeds are sanitised, churn-limited and https-only; peers are signed, rate-limited, never relayed, and their spoofability travels with them | Poisoned feeds, compromised peers, loops | Built |
 | 9 | **Never amplify.** The defence never sends traffic towards a subject (no resets, no ICMP, no abuse reports, no decoy replies) on forgeable evidence | Reflection: making us attack a third party | Holds today because afw only drops silently. Binding rule for v0.2 decoys and v0.3 reports |
@@ -43,12 +43,12 @@ Now the same drop only stops that address from opening connections to us. The at
 | Brute-force from a cloud or CDN egress address | Dropped for inbound only; our traffic to that provider is untouched |
 | Spoof scans "from" your phone so your home server rejects it | Your phone has earned trust: observed only |
 | Real abuse from an address shared with your phone (CGNAT) | Dropped for 10 minutes, escalated as a possible shared address; you can `afw unblock` |
-| Exhaust the budget with spoofed sources, then attack | Spoofed actions use their own half; proven drops still have budget; exhaustion is a critical escalation |
+| Exhaust the budget with spoofed sources, then attack | Spoofed actions use their own half; proven drops still have budget; exhaustion is a critical escalation, and an attacker the budget refused is tried again as soon as it refills |
 | Repeatedly spoof a victim to get it blocked for a day | TTL never grows on forgeable evidence: 10 minutes, every time |
 | Flood noise to hide a brute force from the sampler | Sensitive ports have their own sampling budget |
 | Poison a feed with the LAN or a giant range | Stripped by the sanitiser; a sudden large change is refused |
 | Compromise a peer | Its verdicts are weighted evidence, pass every local rail, last at most an hour and are never relayed |
-| Groom trust, then attack | Trust takes sessions on two days and only protects against forged evidence; proven abuse still drops |
+| Groom trust, then attack | Trust takes real use spread over 20 hours and only protects against forged evidence; proven abuse still drops |
 | Spoof a LAN device's address to get it "quarantined" | afw never holds a device by itself; only a person can, and the hold is enforced on the hardware address, not the IP ([devices-and-doors.md](devices-and-doors.md)). Internal devices are otherwise capped at observe. The original rule stands: link-layer identity (MAC, switch port) and proven evidence, never IP alone |
 
 ## Holds and locks are bounded too

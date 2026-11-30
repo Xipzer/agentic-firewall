@@ -3,11 +3,14 @@ package reputation
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Xipzer/agentic-firewall/internal/config"
 )
@@ -138,5 +141,76 @@ func TestHTTPOnly(t *testing.T) {
 	m := NewManager([]config.Feed{f}, t.TempDir(), 8, 16, func() []netip.Prefix { return nil })
 	if err := m.Refresh(context.Background(), f); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("plain http accepted: %v", err)
+	}
+}
+
+// Some feeds only return a short window unless asked for a longer one (the
+// ISC research list now gives 7 days by default), so URLs can name dates.
+func TestFeedURLDateWindow(t *testing.T) {
+	var got []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.URL.RequestURI())
+		fmt.Fprintln(w, `[{"ipv4":"162.142.125.10"}]`)
+	}))
+	defer srv.Close()
+	f := config.Feed{Name: "isc", URL: srv.URL + "/api/threatcategory/research/{date-30d}/{date}?json", Action: "benign"}
+	m := NewManager([]config.Feed{f}, t.TempDir(), 8, 16, func() []netip.Prefix { return nil })
+	m.client = srv.Client()
+	m.now = func() time.Time { return time.Date(2026, 11, 30, 23, 59, 0, 0, time.FixedZone("x", -5*3600)) }
+	if err := m.Refresh(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "/api/threatcategory/research/2026-11-01/2026-12-01?json" {
+		t.Fatalf("requested %v", got)
+	}
+}
+
+// A list that quietly shrinks, is refused by the change guard, or stops
+// changing must say so in the feed's status, even while the last good
+// copy stays in use.
+func TestFeedShrinkageAndStalenessAreReported(t *testing.T) {
+	dir := t.TempDir()
+	url := writeFeed(t, dir, "feed.txt", ips(200, 0))
+	f := config.Feed{Name: "bl", URL: url, Action: "drop", Direction: "in", MaxChange: 0.9, StaleAfter: config.Duration(72 * time.Hour)}
+	m := NewManager([]config.Feed{f}, dir, 8, 16, func() []netip.Prefix { return nil })
+	clock := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	m.now = func() time.Time { return clock }
+	state := func() FeedState { return m.States()[0] }
+	if err := m.Refresh(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	writeFeed(t, dir, "feed.txt", ips(90, 0)) // within max_change, but under half the size
+	if err := m.Refresh(context.Background(), f); err == nil || !strings.Contains(err.Error(), "refused") {
+		t.Fatalf("a list that shrank by more than half was accepted: %v", err)
+	}
+	if st := state(); !strings.Contains(st.Refused, "shrank from 200 to 90") || st.RefusedAt.IsZero() || st.Entries != 200 {
+		t.Fatalf("refusal not reported: %+v", st)
+	}
+	writeFeed(t, dir, "feed.txt", ips(200, 0))
+	for i := 0; i < 3; i++ {
+		clock = clock.Add(24 * time.Hour)
+		if err := m.Refresh(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+		if st := state(); st.Refused != "" {
+			t.Fatalf("an accepted refresh kept the old refusal: %+v", st)
+		}
+	}
+	if st := state(); !strings.Contains(st.Stale, "unchanged for 3 days") || !st.Changed.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("an unchanged list is not reported stale: %+v", st)
+	}
+	// What changed when survives a restart.
+	m2 := NewManager([]config.Feed{f}, dir, 8, 16, func() []netip.Prefix { return nil })
+	m2.now = m.now
+	m2.LoadCache()
+	if st := m2.States()[0]; st.Stale == "" || !st.Changed.Equal(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)) {
+		t.Fatalf("after a restart: %+v", st)
+	}
+	writeFeed(t, dir, "feed.txt", ips(200, 5))
+	if err := m.Refresh(context.Background(), f); err != nil {
+		t.Fatal(err)
+	}
+	if st := state(); st.Stale != "" || !st.Changed.Equal(clock) {
+		t.Fatalf("a changed list still reported stale: %+v", st)
 	}
 }

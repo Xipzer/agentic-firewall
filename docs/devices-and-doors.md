@@ -21,7 +21,7 @@ Most of afw watches strangers. This part watches what is yours: the machines ins
 
 "Not trusted" does not expire. A machine that goes quiet has not become clean.
 
-Attempts alone are never proof, however many: a neighbour on the same network can send packets that carry another device's address. That includes attempts to reach an address on a threat list, which afw blocks before they complete. A device that keeps trying stays on "acting oddly" for as long as it tries.
+Attempts alone are never proof, however many: a neighbour on the same network can send packets that carry another device's address. That includes attempts to reach an address on a threat list, which afw blocks before they complete. A device that keeps trying stays on "acting oddly" for as long as it tries. Addresses known only from such attempts may take at most an eighth of the device list and only ever push each other out, so a flood of made-up addresses cannot make afw forget a real device or the places it usually talks to.
 
 afw judges every inside device the same way, including the ones on the never-blocked list. If you scan your own network from your laptop, afw will say the laptop touched a decoy, and you say it is clean.
 
