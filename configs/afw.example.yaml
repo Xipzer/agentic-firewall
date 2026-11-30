@@ -149,9 +149,9 @@ feeds:
     action: drop
     direction: both
     refresh: 12h
-  - name: feodo-c2
+  - name: feodo-c2        # stale since Jun 2026, one cloud address: observe until it moves again
     url: https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt
-    action: drop
+    action: observe
     direction: both
     refresh: 1h
   - name: et-compromised
