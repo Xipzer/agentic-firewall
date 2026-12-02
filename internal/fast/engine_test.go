@@ -622,3 +622,29 @@ func TestForgedNoiseCannotEraseProvenEvidence(t *testing.T) {
 		t.Fatalf("forged noise hid a real brute force: %+v (evicted %d)", d, s.e.Stats.Evicted)
 	}
 }
+
+// Found on the first real network (2 Dec 2026): a server whose own health
+// checks to a sleeping peer on the same private network never completed was
+// reported as an inside device flooding. The machine afw runs on is never a
+// subject, whoever it was calling.
+func TestOwnFailedCallsToInsidePeersAreNeverASubject(t *testing.T) {
+	s := newSim()
+	for i := 0; i < 70; i++ {
+		at := s.at(time.Duration(i) * 800 * time.Millisecond)
+		// Outgoing calls are not sampled, so only the close is seen, unanswered.
+		s.ev(at, KindEnd, addrport("192.168.1.2", 40000+i), "192.168.1.9:8792")
+		s.ev(at, KindNew, addrport("192.168.1.2", 50000+i), "192.168.1.9:8793")
+	}
+	s.advance(s.at(70 * time.Second))
+	if d, ok := s.last("192.168.1.2/32"); ok {
+		t.Fatalf("this machine became a subject: %+v", d)
+	}
+	// A different inside device doing the same is still noticed.
+	for i := 0; i < 70; i++ {
+		s.ev(s.at(70*time.Second+time.Duration(i)*800*time.Millisecond), KindEnd, addrport("192.168.1.77", 40000+i), "192.168.1.9:8792")
+	}
+	s.advance(s.at(140 * time.Second))
+	if _, ok := s.last("192.168.1.77/32"); !ok {
+		t.Fatal("another inside device with the same behaviour went unnoticed: the test would pass on a deaf engine")
+	}
+}

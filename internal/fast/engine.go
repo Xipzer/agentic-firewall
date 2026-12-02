@@ -313,8 +313,8 @@ func (e *Engine) Ingest(ev Event) {
 		return
 	}
 	dir := e.Direction(src, dst)
-	if dir == DirLocal || (dir == DirOutbound && netx.Contains(e.p.Local, src)) {
-		return // this machine's own traffic is never a subject
+	if netx.Contains(e.p.Local, src) {
+		return // this machine's own traffic is never a subject, whoever it calls
 	}
 	internal := dir == DirOutbound || dir == DirInternal
 	key := ev.key()
