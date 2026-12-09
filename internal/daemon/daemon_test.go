@@ -412,3 +412,21 @@ func TestAdminStaysProtectedAfterLoggingOut(t *testing.T) {
 		t.Fatal("admin still protected after AdminHold")
 	}
 }
+
+// Found on the real-network trial: the evidence graph's built-in cap of
+// 200 000 nodes is about 230 MB, so rebuilding it from a week's journal
+// filled the service's 256 MB limit and afw was killed every day or two.
+func TestEvidenceGraphFitsTheServiceMemoryLimit(t *testing.T) {
+	d, _, _ := newTestDaemon(t, "shadow")
+	if c := config.Default().MaxGraphNodes; c <= 0 || c*1200 > 64<<20 {
+		t.Fatalf("default graph cap %d nodes is over 64 MB", c)
+	}
+	for i := 0; i < config.Default().MaxGraphNodes+5000; i++ {
+		v := &afp.Verdict{Envelope: afp.NewEnvelope(afp.TypeVerdict, d.src), Subject: afp.Subject{Kind: afp.SubjectHost, Value: netip.AddrFrom4([4]byte{45, byte(i >> 16), byte(i >> 8), byte(i)}).String()},
+			Action: afp.ActionObserve, Confidence: 0.5, TTL: "10m", Reason: "r"}
+		d.Graph.Ingest(v)
+	}
+	if n := d.Graph.Len(); n > config.Default().MaxGraphNodes {
+		t.Fatalf("graph holds %d nodes, cap %d", n, config.Default().MaxGraphNodes)
+	}
+}

@@ -31,6 +31,7 @@ TestAdminIsFoundFromLiveSSHSessions
 
 TestAdminStaysProtectedAfterLoggingOut
 TestFamiliarServiceIsNotBruteForce
+TestEvidenceGraphFitsTheServiceMemoryLimit
 
 # Holding a device and locking a port are the owner's, and cannot hurt the owner
 TestDeviceDistrustIsStickyAndAfwNeverHoldsByItself

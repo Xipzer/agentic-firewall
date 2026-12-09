@@ -184,7 +184,7 @@ func (d *Daemon) Init() error {
 			Hold: d.Cfg.Canary.Hold.D(), MaxConns: d.Cfg.Canary.MaxConns}, d.Log)
 	}
 	d.initNetwork()
-	d.Graph = graph.New(0)
+	d.Graph = graph.New(d.Cfg.MaxGraphNodes)
 	d.act = &activity{}
 	n := 0
 	for _, f := range JournalFiles(d.Cfg.Log.Path, d.Cfg.Log.Keep) {

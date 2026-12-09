@@ -51,12 +51,14 @@ type Config struct {
 	SensitivePorts []uint16 `yaml:"sensitive_ports"`
 	ServicePorts   []uint16 `yaml:"service_ports"`
 	MaxSubjects    int      `yaml:"max_subjects"`
-	Heuristics     Heuristics
-	Policy         Policy
-	Budget         Budget
-	BreakGlass     BreakGlass `yaml:"breakglass"`
-	Analyst        Analyst
-	Canary         Canary
+	// MaxGraphNodes bounds the evidence graph, about 1.2 KB a node.
+	MaxGraphNodes int `yaml:"max_graph_nodes"`
+	Heuristics    Heuristics
+	Policy        Policy
+	Budget        Budget
+	BreakGlass    BreakGlass `yaml:"breakglass"`
+	Analyst       Analyst
+	Canary        Canary
 	// Devices names machines inside the network. Marking one critical means
 	// afw will not cut it off without an explicit second confirmation.
 	Devices       []DeviceLabel `yaml:"devices"`
@@ -257,6 +259,7 @@ func Default() Config {
 		InternalMax:    "observe",
 		SensitivePorts: []uint16{21, 22, 23, 445, 1433, 2323, 3306, 3389, 5432, 5900, 6379, 8291, 9200, 27017},
 		MaxSubjects:    32768,
+		MaxGraphNodes:  40000,
 		Heuristics: Heuristics{
 			Window: Duration(10 * time.Second), LongWindow: Duration(10 * time.Minute),
 			HandshakeWait: Duration(3 * time.Second), ShortSession: Duration(5 * time.Second),
@@ -430,6 +433,9 @@ func (c *Config) Validate() error {
 		if dv.Name == "" || (dv.MAC == "") == (dv.Addr == "") || dv.MAC != "" && merr != nil || dv.Addr != "" && aerr != nil {
 			errs = append(errs, fmt.Errorf("device %q: needs a name and either mac or addr", dv.Name))
 		}
+	}
+	if c.MaxGraphNodes < 1000 || c.MaxGraphNodes > 2000000 {
+		errs = append(errs, errors.New("max_graph_nodes must be between 1000 and 2000000"))
 	}
 	if c.MaxSubjects < 128 || c.MaxSubjects > 1<<22 {
 		errs = append(errs, errors.New("max_subjects must be between 128 and 4194304"))

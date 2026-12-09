@@ -63,7 +63,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	}
 	d.mu.Unlock()
 	d.do(func() {
-		s.Engine = map[string]any{"stats": d.Engine.Stats, "active": d.Engine.Active(), "pressure": d.Engine.Pressure(d.Now()), "sizes": d.Engine.Sizes()}
+		s.Engine = map[string]any{"stats": d.Engine.Stats, "active": d.Engine.Active(), "pressure": d.Engine.Pressure(d.Now()), "sizes": d.Engine.Sizes(), "graph_nodes": d.Graph.Len()}
 		s.Posture = map[string]any{"level": d.Posture.Level().String(), "since": d.Posture.Since(), "reasons": d.Posture.Reasons,
 			"baseline_per_sec": d.Posture.Baseline()}
 		if d.Posture.Level() == posture.BreakGlass {

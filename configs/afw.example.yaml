@@ -55,6 +55,11 @@ internal_max_action: observe
 # Ports you publish to the internet. Bursts to them count at a tenth.
 service_ports: []
 
+# Memory: each source tracked costs about 4 KB, each evidence graph node
+# about 1.2 KB. The defaults fit the 256 MB limit in deploy/afw.service.
+# max_subjects: 32768
+# max_graph_nodes: 40000
+
 # Logins and admin services: short sessions here count double.
 # sensitive_ports: [21, 22, 23, 445, 1433, 2323, 3306, 3389, 5432, 5900, 6379, 8291, 9200, 27017]
 
