@@ -53,7 +53,7 @@ Class names are dotted: the family first, then detail, then modifiers such as `.
 | | beaconing to unlisted C2 | flow only | no | **gap**: v0.2 periodicity detection |
 | | DNS tunnelling | no | no | **gap**: v0.2 DNS view |
 | **Lateral movement** | `lateral.scan.*` (inside device scanning) | yes | yes | mark the device not trusted and tell the owner, who can quarantine or contain it by hardware address |
-| | `lateral.bruteforce` (inside device guessing passwords) | yes, on the targeted host | yes | observe and escalate |
+| | `lateral.bruteforce` (inside device guessing passwords) | yes, on the targeted host | yes | observe and escalate. Not counted on a service the device already uses every day (10+ sessions of normal length over 2+ hours, kept 7 days): connection pools and health checks look like guessing. A device that turns on its own database is a **gap** |
 | | ARP or DHCP spoofing | no | no | **gap**: link layer, v0.2 |
 | **Exfiltration** | large or unusual uploads to a new destination | flow only | no | **gap**: v0.2 volume baselines per device and destination |
 | | slow drip over an encrypted channel | no | no | **gap**: needs host view |

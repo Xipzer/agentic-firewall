@@ -19,7 +19,7 @@ mode: shadow
 probation: 15m
 
 # Never acted on by any agent. Own addresses, default gateways, DNS resolvers
-# and everyone logged in over SSH are added automatically
+# and everyone logged in over SSH (held 6 h after their last login) are added automatically
 # (auto_protect: false turns that off).
 protected:
   - 192.168.1.1        # router

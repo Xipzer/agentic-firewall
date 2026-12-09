@@ -29,6 +29,9 @@ TestTrustTableCannotBeWipedFromOneRange
 TestForgedNoiseCannotEraseProvenEvidence
 TestAdminIsFoundFromLiveSSHSessions
 
+TestAdminStaysProtectedAfterLoggingOut
+TestFamiliarServiceIsNotBruteForce
+
 # Holding a device and locking a port are the owner's, and cannot hurt the owner
 TestDeviceDistrustIsStickyAndAfwNeverHoldsByItself
 TestForgeableEvidenceOnlyPutsADeviceOnWatch
@@ -86,6 +89,8 @@ FuzzControl
 TestOutOfRangeConfigIsRefused
 
 # Out of scope: clock steps, broken kernel tooling, huge or hostile tables
+TestIdleSubjectsAreForgotten
+TestActionHoldsSubjectInMemory
 TestClockStepsKeepDetectionAndPunishmentProportional
 TestClockStepBackDoesNotDrainTheBudget
 TestBreakGlassHoldSurvivesClockStepBack
@@ -98,6 +103,8 @@ TestBrokenNFTIsSurvived
 TestMissingNFTFailsOpenAtStart
 
 # It still detects what it claims to
+TestFamiliarityNeedsSpreadAndCompletedSessions
+TestStageHistoryOutlivesIdleExpiry
 TestSSHBruteForceIsDropped
 TestNormalUsageStaysQuiet
 TestDecoyTouchDropsImmediately

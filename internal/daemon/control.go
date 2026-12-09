@@ -9,6 +9,8 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strconv"
 	"time"
 
@@ -38,6 +40,7 @@ type Status struct {
 	Incidents    map[string]uint64            `json:"incidents"`
 	Decoys       map[string]any               `json:"decoys,omitempty"`
 	Adviser      map[string]any               `json:"adviser"`
+	Memory       map[string]uint64            `json:"memory"`
 	Extra        map[string]map[string]uint64 `json:"-"`
 }
 
@@ -50,13 +53,17 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	for _, p := range d.Guard.Protected() {
 		s.Protected = append(s.Protected, p.String())
 	}
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	s.Memory = map[string]uint64{"heap_inuse_kb": m.HeapInuse >> 10, "heap_live_kb": m.HeapAlloc >> 10, "sys_kb": m.Sys >> 10,
+		"gc_runs": uint64(m.NumGC), "limit_kb": uint64(max(debug.SetMemoryLimit(-1), 0)) >> 10}
 	d.mu.Lock()
 	if !d.probation.IsZero() && !d.confirmed {
 		s.Probation = "disarms at " + d.probation.Format(time.RFC3339) + " unless `afw confirm` is run"
 	}
 	d.mu.Unlock()
 	d.do(func() {
-		s.Engine = map[string]any{"stats": d.Engine.Stats, "active": d.Engine.Active(), "pressure": d.Engine.Pressure(d.Now())}
+		s.Engine = map[string]any{"stats": d.Engine.Stats, "active": d.Engine.Active(), "pressure": d.Engine.Pressure(d.Now()), "sizes": d.Engine.Sizes()}
 		s.Posture = map[string]any{"level": d.Posture.Level().String(), "since": d.Posture.Since(), "reasons": d.Posture.Reasons,
 			"baseline_per_sec": d.Posture.Baseline()}
 		if d.Posture.Level() == posture.BreakGlass {

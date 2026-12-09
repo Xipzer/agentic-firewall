@@ -49,6 +49,7 @@ Now the same drop only stops that address from opening connections to us. The at
 | Poison a feed with the LAN or a giant range | Stripped by the sanitiser; a sudden large change is refused |
 | Compromise a peer | Its verdicts are weighted evidence, pass every local rail, last at most an hour and are never relayed |
 | Groom trust, then attack | Trust takes real use spread over 20 hours and only protects against forged evidence; proven abuse still drops |
+| Groom a familiar service from inside, then guess passwords on it | Familiarity takes 10+ completed sessions over 2+ hours on that one service and is lost after 7 days unused. Inside devices are only watched anyway; guessing on any other port is still seen |
 | Spoof a LAN device's address to get it "quarantined" | afw never holds a device by itself; only a person can, and the hold is enforced on the hardware address, not the IP ([devices-and-doors.md](devices-and-doors.md)). Internal devices are otherwise capped at observe. The original rule stands: link-layer identity (MAC, switch port) and proven evidence, never IP alone |
 
 ## Holds and locks are bounded too

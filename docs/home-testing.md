@@ -32,7 +32,7 @@ sudo afw mode enforce        # disarms itself in 15 minutes...
 sudo afw confirm             # ...unless you confirm you can still reach the Pi
 ```
 
-Check from a second device that your normal use still works before confirming. Your SSH session's address is protected automatically while you are logged in.
+Check from a second device that your normal use still works before confirming. Your SSH session's address is protected automatically while you are logged in and for 6 hours after your last login, so short scripted logins cannot get you slowed.
 
 ## Decoys
 

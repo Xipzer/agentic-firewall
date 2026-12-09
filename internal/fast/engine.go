@@ -75,6 +75,10 @@ type flowRec struct {
 	established bool
 	failed      bool
 	sensitive   bool
+	// familiar: an inside device calling a service it uses every day, so a
+	// refusal or a short session there is not evidence (see FamiliarRecord).
+	familiar bool
+	internal bool
 }
 
 type pendingItem struct {
@@ -181,10 +185,96 @@ type Engine struct {
 	// the engine, so its own time never runs backwards (see at).
 	clock time.Time
 	off   time.Duration
+	// nextExpire is when idle subjects are next forgotten (see expire).
+	nextExpire time.Time
+	// familiar holds the services each inside device uses every day (see FamiliarRecord).
+	familiar map[netip.Prefix]map[netip.AddrPort]*FamiliarRecord
 }
 
 type Stats struct {
-	Events, Evicted, FlowsDropped, Decisions, ClockSteps uint64
+	Events, Evicted, Expired, FlowsDropped, Decisions, ClockSteps uint64
+}
+
+// Sizes reports how much state the engine holds, for the status page.
+func (e *Engine) Sizes() map[string]uint64 {
+	n := 0
+	for _, m := range e.familiar {
+		n += len(m)
+	}
+	return map[string]uint64{"subjects": uint64(len(e.subjects)), "proven": uint64(e.proven.Len()), "flows": uint64(len(e.flows)),
+		"pending": uint64(len(e.pending)), "ended": uint64(len(e.ended)), "active": uint64(len(e.active)), "trust": uint64(len(e.trust)),
+		"offences": uint64(len(e.offences)), "flagged": uint64(len(e.localFlag)), "familiar": uint64(n)}
+}
+
+// expireEvery is how often idle subjects are swept out of memory.
+const expireEvery = time.Minute
+
+// idleFor is how long a subject must have been silent before it is
+// forgotten. Every window it is judged on has emptied by then; one with
+// attack stages on record is kept for ChainWindow so a returning source is
+// still linked into a chain.
+func (e *Engine) idleFor(s *subject) time.Duration {
+	d := max(e.p.H.LongWindow.D(), e.p.H.Window.D(), failWindow)
+	if len(s.stages) > 0 {
+		d = max(d, ChainWindow)
+	}
+	return d
+}
+
+// expire forgets subjects that have gone quiet. The LRU cap alone bounds
+// memory only once the table is full, and a public server meets tens of
+// thousands of one-off scanners a day, so without this the table always
+// grows to the cap and sits there. Subjects with a live action or a peer's
+// report are kept until those lapse.
+func (e *Engine) expire(now time.Time) {
+	if now.Before(e.nextExpire) {
+		return
+	}
+	e.nextExpire = now.Add(expireEvery)
+	for _, l := range []*list.List{e.lru, e.proven} {
+		for el := l.Back(); el != nil; {
+			prev := el.Prev()
+			k := el.Value.(netip.Prefix)
+			s := e.subjects[k]
+			idle := now.Sub(s.lastSeen)
+			if idle < max(e.p.H.LongWindow.D(), e.p.H.Window.D(), failWindow) {
+				break // the lists are ordered by last activity
+			}
+			_, active := e.active[k]
+			if idle >= e.idleFor(s) && !active && !e.peerLive(s, now) {
+				l.Remove(el)
+				delete(e.subjects, k)
+				delete(e.dirty, k)
+				e.Stats.Expired++
+			} else if len(s.ports.m)+len(s.hosts.m)+len(s.sources.m) > 0 {
+				// Kept for its stage history only: every window has emptied,
+				// so the per-port and per-host sets are dead weight. A
+				// scanner's can hold a thousand entries.
+				s.ports, s.hosts, s.sources = newDistinct[uint16](s.ports.cap), newDistinct[netip.Addr](s.hosts.cap), newDistinct[netip.Addr](s.sources.cap)
+			}
+			el = prev
+		}
+	}
+	for k, t := range e.localFlag {
+		if !now.Before(t) {
+			delete(e.localFlag, k)
+		}
+	}
+	for k, t := range e.grace {
+		if !now.Before(t) {
+			delete(e.grace, k)
+		}
+	}
+	e.forgetFamiliar(now)
+}
+
+func (e *Engine) peerLive(s *subject, now time.Time) bool {
+	for _, pe := range s.peers {
+		if now.Before(pe.until) {
+			return true
+		}
+	}
+	return false
 }
 
 // clockStep is how far time may go backwards before it counts as the wall
@@ -351,8 +441,9 @@ func (e *Engine) onNew(ev Event, key flowKey, src, dst netip.Addr, dir Direction
 		}
 	}
 	weight := uint32(10)
-	if e.svc[port] && dir == DirInbound {
-		weight = 1 // published services see legitimate bursts; count them at a tenth
+	familiar := internal && e.isFamiliar(s.key, unmapAP(ev.Dst), now)
+	if e.svc[port] && dir == DirInbound || familiar {
+		weight = 1 // published services and familiar ones see legitimate bursts; count them at a tenth
 	}
 	for _, x := range []*subject{s, a} {
 		if x == nil {
@@ -388,7 +479,7 @@ func (e *Engine) onNew(ev Event, key flowKey, src, dst netip.Addr, dir Direction
 				e.Stats.FlowsDropped++
 				return
 			}
-			rec := &flowRec{subj: s.key, start: now, sensitive: e.sens[port]}
+			rec := &flowRec{subj: s.key, start: now, sensitive: e.sens[port], familiar: familiar, internal: internal}
 			if a != nil {
 				rec.agg = a.key
 			}
@@ -407,7 +498,8 @@ func (e *Engine) onEstablished(ev Event, key flowKey, src netip.Addr, dir Direct
 			return
 		}
 		s, a := e.subjectsFor(src, dir, internal, ev.Time)
-		rec = &flowRec{subj: s.key, start: ev.Time, sensitive: e.sens[ev.Dst.Port()]}
+		rec = &flowRec{subj: s.key, start: ev.Time, sensitive: e.sens[ev.Dst.Port()], internal: internal,
+			familiar: internal && e.isFamiliar(s.key, unmapAP(ev.Dst), ev.Time)}
 		if a != nil {
 			rec.agg = a.key
 		}
@@ -429,6 +521,9 @@ func (e *Engine) onEnd(ev Event, key flowKey, src, dst netip.Addr, dir Direction
 	rec, ok := e.flows[key]
 	if !ok {
 		if ev.Proto != ProtoTCP || ev.Assured || e.recentlyEnded(key, ev.Time) {
+			return
+		}
+		if internal && e.isFamiliar(netx.HostKey(src), unmapAP(ev.Dst), ev.Time) {
 			return
 		}
 		// A failed attempt the NFLOG sampler missed (rate limit or burst).
@@ -455,26 +550,35 @@ func (e *Engine) onEnd(ev Event, key flowKey, src, dst netip.Addr, dir Direction
 	}
 	e.markEnded(key, ev.Time)
 	delete(e.flows, key)
+	length := ev.Time.Sub(rec.start)
+	short := length < e.p.H.ShortSession.D()
+	// Earned trust and familiarity do not depend on the subject still being
+	// in memory: a long session outlives the subject's idle expiry.
+	switch {
+	case rec.established && !short && rec.internal:
+		e.learnFamiliar(rec.subj, key.dst, ev.Time)
+	case rec.established && !rec.internal && length >= TrustSession:
+		e.recordTrust(rec.subj, ev.Time, ev.Bytes, length)
+	}
 	for _, k := range []netip.Prefix{rec.subj, rec.agg} {
 		x, ok := e.subjects[k]
 		if !ok {
 			continue
 		}
 		switch {
+		case rec.familiar:
 		case !rec.established && !rec.failed:
 			x.fails.add(ev.Time, 1)
 			if k == rec.agg && k.IsValid() {
 				e.gFails.add(ev.Time, 1)
 			}
-		case rec.established && ev.Time.Sub(rec.start) < e.p.H.ShortSession.D():
+		case rec.established && short:
 			n := uint32(1)
 			if rec.sensitive {
 				n = 2
 			}
 			x.short.add(ev.Time, n)
 			e.prove(x)
-		case rec.established && k == rec.subj && !x.internal && ev.Time.Sub(rec.start) >= TrustSession:
-			e.recordTrust(k, ev.Time, ev.Bytes, ev.Time.Sub(rec.start))
 		}
 		x.remember(ev)
 		e.dirty[k] = struct{}{}
@@ -603,6 +707,136 @@ func (e *Engine) dropTrust(k netip.Prefix) {
 		delete(m, k)
 		if len(m) == 0 {
 			delete(e.trustRange, rk)
+		}
+	}
+}
+
+// FamiliarRecord is an inside device's history with one service it uses: a
+// database, a peer's health port. Connection pools and health checks open
+// many short sessions there and see refusals while the service restarts,
+// which otherwise reads as password guessing or a flood.
+type FamiliarRecord struct {
+	Sessions int       `json:"sessions"`
+	First    time.Time `json:"first"`
+	Last     time.Time `json:"last"`
+}
+
+const (
+	// A service is familiar to an inside device after this many sessions
+	// of normal length, the first and last FamiliarSpread apart.
+	familiarSessions = 10
+	FamiliarSpread   = 2 * time.Hour
+	// FamiliarKeep is how long a familiar service is remembered unused.
+	FamiliarKeep        = 7 * 24 * time.Hour
+	maxFamiliarDevices  = 256
+	maxFamiliarServices = 32
+)
+
+func (r *FamiliarRecord) earned() bool {
+	return r.Sessions >= familiarSessions && r.Last.Sub(r.First) >= FamiliarSpread
+}
+
+// isFamiliar reports whether the inside device subj has earned familiarity
+// with the service dst. Only completed sessions of normal length count, so a
+// device cannot make a service familiar by failing at it.
+func (e *Engine) isFamiliar(subj netip.Prefix, dst netip.AddrPort, now time.Time) bool {
+	r, ok := e.familiar[subj][dst]
+	return ok && r.earned() && now.Sub(r.Last) < FamiliarKeep
+}
+
+func (e *Engine) learnFamiliar(subj netip.Prefix, dst netip.AddrPort, now time.Time) {
+	if e.familiar == nil {
+		e.familiar = map[netip.Prefix]map[netip.AddrPort]*FamiliarRecord{}
+	}
+	m, ok := e.familiar[subj]
+	if !ok {
+		if len(e.familiar) >= maxFamiliarDevices {
+			delete(e.familiar, oldestFamiliar(e.familiar))
+		}
+		m = map[netip.AddrPort]*FamiliarRecord{}
+		e.familiar[subj] = m
+	}
+	r, ok := m[dst]
+	if !ok {
+		if len(m) >= maxFamiliarServices {
+			var pick netip.AddrPort
+			for k, x := range m {
+				if !pick.IsValid() || x.Last.Before(m[pick].Last) {
+					pick = k
+				}
+			}
+			delete(m, pick)
+		}
+		r = &FamiliarRecord{First: now}
+		m[dst] = r
+	}
+	r.Sessions++
+	r.Last = now
+}
+
+func oldestFamiliar(f map[netip.Prefix]map[netip.AddrPort]*FamiliarRecord) netip.Prefix {
+	var pick netip.Prefix
+	var pt time.Time
+	for k, m := range f {
+		var last time.Time
+		for _, r := range m {
+			if r.Last.After(last) {
+				last = r.Last
+			}
+		}
+		if !pick.IsValid() || last.Before(pt) {
+			pick, pt = k, last
+		}
+	}
+	return pick
+}
+
+func (e *Engine) forgetFamiliar(now time.Time) {
+	for k, m := range e.familiar {
+		for p, r := range m {
+			if now.Sub(r.Last) >= FamiliarKeep {
+				delete(m, p)
+			}
+		}
+		if len(m) == 0 {
+			delete(e.familiar, k)
+		}
+	}
+}
+
+// FamiliarSnapshot and LoadFamiliar persist familiar services across restarts.
+func (e *Engine) FamiliarSnapshot() map[string]map[string]FamiliarRecord {
+	out := make(map[string]map[string]FamiliarRecord, len(e.familiar))
+	for k, m := range e.familiar {
+		o := make(map[string]FamiliarRecord, len(m))
+		for p, r := range m {
+			o[p.String()] = *r
+		}
+		out[k.String()] = o
+	}
+	return out
+}
+
+func (e *Engine) LoadFamiliar(in map[string]map[string]FamiliarRecord) {
+	if e.familiar == nil {
+		e.familiar = map[netip.Prefix]map[netip.AddrPort]*FamiliarRecord{}
+	}
+	for ks, m := range in {
+		k, err := netip.ParsePrefix(ks)
+		if err != nil || !netx.Contains(e.p.Internal, k.Addr()) || len(e.familiar) >= maxFamiliarDevices {
+			continue
+		}
+		k = k.Masked()
+		for ps, r := range m {
+			p, err := netip.ParseAddrPort(ps)
+			if err != nil || r.Sessions < 0 || r.Last.Before(r.First) || len(e.familiar[k]) >= maxFamiliarServices {
+				continue
+			}
+			if e.familiar[k] == nil {
+				e.familiar[k] = map[netip.AddrPort]*FamiliarRecord{}
+			}
+			rr := r
+			e.familiar[k][p] = &rr
 		}
 	}
 }
@@ -867,6 +1101,7 @@ func (s *subject) remember(ev Event) {
 func (e *Engine) Tick(now time.Time) []Decision {
 	now = e.at(now)
 	e.sweep(now)
+	e.expire(now)
 	keys := make([]netip.Prefix, 0, len(e.dirty))
 	for k := range e.dirty {
 		keys = append(keys, k)
@@ -905,6 +1140,9 @@ func (e *Engine) sweep(now time.Time) {
 			continue
 		}
 		rec.failed = true
+		if rec.familiar {
+			continue
+		}
 		if rec.agg.IsValid() { // only external subjects have an aggregate
 			e.gFails.add(now, 1)
 		}

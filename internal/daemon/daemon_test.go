@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -385,5 +386,29 @@ func TestStatusHasNoDataRace(t *testing.T) {
 			return
 		default:
 		}
+	}
+}
+
+// Found on the real-network trial: three scripted SSH logins from the
+// operator's home address, each over in seconds, got it slowed as a password
+// guesser, because it was protected only while a login was open.
+func TestAdminStaysProtectedAfterLoggingOut(t *testing.T) {
+	d, _, _ := newTestDaemon(t, "shadow")
+	clock := time.Date(2026, 12, 2, 4, 40, 0, 0, time.UTC)
+	d.Now = func() time.Time { return clock }
+	home := netip.MustParsePrefix("151.230.124.236/32")
+	logged := []netip.Prefix{home}
+	d.discover = func() config.Discovered { return config.Discovered{Admin: logged} }
+	if !slices.Contains(d.protectedNow(), home) {
+		t.Fatal("logged-in admin not protected")
+	}
+	logged = nil
+	clock = clock.Add(AdminHold - time.Minute)
+	if !slices.Contains(d.protectedNow(), home) {
+		t.Fatal("admin dropped from protection within AdminHold of logging out")
+	}
+	clock = clock.Add(2 * time.Minute)
+	if slices.Contains(d.protectedNow(), home) {
+		t.Fatal("admin still protected after AdminHold")
 	}
 }

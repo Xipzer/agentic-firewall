@@ -95,7 +95,17 @@ type Daemon struct {
 	lastShed  uint64
 	reclaimAt time.Time
 	reclaimMu sync.Mutex
+	// adminHeld keeps each SSH login's address protected for AdminHold
+	// after it was last seen logged in.
+	adminHeld map[netip.Prefix]time.Time
+	adminMu   sync.Mutex
 }
+
+// AdminHold is how long an address stays protected after its last SSH
+// login. Scripted logins (a deploy, a health check) last seconds, but the
+// short sessions they leave behind keep counting as evidence for minutes,
+// so protecting only while a login is open let afw slow its own operator.
+const AdminHold = 6 * time.Hour
 
 // New builds a daemon. Enforcer, journal and bus may be swapped before Run.
 func New(cfg config.Config, log *slog.Logger) *Daemon {
@@ -109,9 +119,33 @@ func New(cfg config.Config, log *slog.Logger) *Daemon {
 func (d *Daemon) protectedNow() []netip.Prefix {
 	ps := append([]netip.Prefix(nil), d.Cfg.ProtectedPrefixes()...)
 	if d.Cfg.AutoProtectEnabled() {
-		ps = append(ps, d.discover().All()...)
+		disc := d.discover()
+		ps = append(ps, disc.All()...)
+		ps = append(ps, d.holdAdmins(disc.Admin, d.Now())...)
 	}
 	return netx.Collapse(ps)
+}
+
+// holdAdmins records the addresses logged in now and returns every address
+// still within AdminHold of its last login.
+func (d *Daemon) holdAdmins(live []netip.Prefix, now time.Time) []netip.Prefix {
+	d.adminMu.Lock()
+	defer d.adminMu.Unlock()
+	if d.adminHeld == nil {
+		d.adminHeld = map[netip.Prefix]time.Time{}
+	}
+	for _, p := range live {
+		d.adminHeld[p] = now
+	}
+	var out []netip.Prefix
+	for p, t := range d.adminHeld {
+		if now.Sub(t) >= AdminHold {
+			delete(d.adminHeld, p)
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // Init prepares everything that does not need the kernel.
@@ -546,7 +580,8 @@ func (d *Daemon) feedLoop(ctx context.Context) {
 // housekeeping re-discovers protected subjects (DHCP can move the gateway or
 // resolver) and flushes the journal.
 func (d *Daemon) housekeeping(ctx context.Context) {
-	t := time.NewTicker(time.Minute)
+	// Every 10 s, so a login of a few seconds is seen and held (AdminHold).
+	t := time.NewTicker(10 * time.Second)
 	defer t.Stop()
 	last := fmt.Sprint(d.Guard.Protected())
 	for n := 0; ; n++ {
@@ -555,12 +590,11 @@ func (d *Daemon) housekeeping(ctx context.Context) {
 			return
 		case <-t.C:
 		}
-		d.Journal.Flush()
-		if n%10 == 9 {
-			d.do(d.saveTrust)
+		if n%6 == 5 {
+			d.Journal.Flush()
 		}
-		if n%5 != 4 {
-			continue
+		if n%60 == 59 {
+			d.do(d.saveTrust)
 		}
 		prot := d.protectedNow()
 		if s := fmt.Sprint(prot); s != last {
@@ -621,18 +655,34 @@ func (d *Daemon) loadTrust() {
 	if json.Unmarshal(b, &m) == nil {
 		d.Engine.LoadTrust(m)
 	}
+	if b, err := os.ReadFile(d.familiarPath()); err == nil {
+		var f map[string]map[string]fast.FamiliarRecord
+		if json.Unmarshal(b, &f) == nil {
+			d.Engine.LoadFamiliar(f)
+		}
+	}
 }
 
 func (d *Daemon) saveTrust() {
-	b, err := json.Marshal(d.Engine.TrustSnapshot())
-	if err != nil || os.MkdirAll(d.Cfg.StateDir, 0o750) != nil {
+	if d.NoState {
 		return
 	}
-	tmp := d.trustPath() + ".tmp"
+	writeState(d.Cfg.StateDir, d.trustPath(), d.Engine.TrustSnapshot())
+	writeState(d.Cfg.StateDir, d.familiarPath(), d.Engine.FamiliarSnapshot())
+}
+
+func writeState(dir, path string, v any) {
+	b, err := json.Marshal(v)
+	if err != nil || os.MkdirAll(dir, 0o750) != nil {
+		return
+	}
+	tmp := path + ".tmp"
 	if os.WriteFile(tmp, b, 0o640) == nil {
-		_ = os.Rename(tmp, d.trustPath())
+		_ = os.Rename(tmp, path)
 	}
 }
+
+func (d *Daemon) familiarPath() string { return filepath.Join(d.Cfg.StateDir, "familiar.json") }
 
 func (d *Daemon) updatePosture(ctx context.Context, now time.Time) {
 	p := d.Engine.Pressure(now)

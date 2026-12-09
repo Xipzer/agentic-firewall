@@ -24,6 +24,9 @@ RuntimeDirectory=afw
 StateDirectory=afw
 LogsDirectory=afw
 MemoryMax=256M
+# Go collects harder as it nears this, so afw slows a little instead of
+# being killed by MemoryMax and losing what it has learned.
+Environment=GOMEMLIMIT=200MiB
 
 [Install]
 WantedBy=multi-user.target
