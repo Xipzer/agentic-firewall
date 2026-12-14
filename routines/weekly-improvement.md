@@ -28,4 +28,4 @@ Goal: keep afw getting better every week without Xipz having to ask. Alpha first
 
 ## Who to tell
 
-Xipz's Discord user ID is `1373950239303532656`. Mention him (`<@1373950239303532656>`) only when the run found a real bug, a feed failure, a source worth his attention, or needs a decision. Write the result in two or three plain sentences. If nothing worth his attention happened, do not mention him; archive the thread with `kimaki session archive <thread id>` after the final message.
+Continue in the existing firewall project thread. Never start a new thread or archive this one during scheduled maintenance. Mention Xipz only for a real bug, a feed failure, a source worth his attention or a decision. Keep the result to two or three plain sentences.
