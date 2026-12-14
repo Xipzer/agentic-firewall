@@ -1,11 +1,12 @@
 # Alpha sources: network threat intelligence for agentic-firewall (18 Nov 2026, refreshed 30 Nov 2026)
 
-**Next review: 14 Dec 2026** (feeds, the CSIRT Italia AI-infrastructure feeds and the open calls in section 6). Full rating review: 28 Feb 2027.
+**Next review: 21 Dec 2026** (ISC coverage, ET growth and open calls). Full rating review: 28 Feb 2027.
 
 ## Changelog
 
 | Date | Change |
 |---|---|
+| 14 Dec 2026 | **ISC lost 96% of records** as 13 Nov left the window. All downloads returned HTTP 200. See [measurements and calls](#14-dec-2026). Section 8 rank 2 update: `afw status` now reports `shrink_warning` below half the median of the last accepted sizes on reporting days in the previous 30 UTC days. Advisory only. |
 | 30 Nov 2026 (weekly run, 09:00 UTC) | Feed size check only (full review not due). All ten URLs HTTP 200, same formats. Counts: DROP v4 1,727, v6 90, Feodo 1, ET 577, blocklist.de 21,955, ISC research (30-day window) 19,042 records, Tor 1,257, fullbogons v4 3,000 lines, KEV `2026.11.27` with 1,808 entries, all within 1% of the 01:30 measurement. **IPsum grew 24%** (144,993 to 179,755) in eight hours; growth does not trip the guards and IPsum is `observe` only, but check the research-scanner share at the 14 Dec review. No new calls to grade eight hours after the full refresh |
 | 30 Nov 2026 | Re-downloaded every default feed (section 0.1, section 2.1). **Fixed:** the ISC research-scanner URL now needs an explicit date window; the default returned 812 IPs instead of 14,879 and would have silently dropped the `benign-scanner` labels. **Demoted:** Feodo Tracker to `observe` (no change for 153 days; its only entry is an AWS address); Shadowserver catalogue speed from B to **C** (first to list on 2% of shared CVEs in 180 days). **Promoted:** Censys to **B+** for attacker-infrastructure mapping. **Added:** section 6 (calls graded 18 to 30 Nov), section 7 (new sources: CSIRT Italia AI-infrastructure feeds, Team Cymru, ReliaQuest, Wiz Research, VulnCheck Canaries, the GreyNoise event pages, research on attacks against AI defenders), section 8 (what this changes for afw). Raw notes in [alpha-log-2026-11-30.md](alpha-log-2026-11-30.md) |
 | 29 Nov 2026 | Addendum on the November breaches |
@@ -17,6 +18,16 @@ What this file is for: picking the threat feeds the gateway pulls by default, an
 Labels: **[judgement]** marks my own inference. Everything else has a link, or was measured from the live files on 18 Nov 2026 or 30 Nov 2026 (section 2.1 shows how). Every URL in the feed tables was downloaded on both dates and the format was checked against the real file.
 
 ---
+
+### 14 Dec 2026
+
+The [configured window](https://isc.sans.edu/api/threatcategory/research/2026-11-14/2026-12-14?json) returned 812 records twice, down from 19,042. Starting on [13 Nov](https://isc.sans.edu/api/threatcategory/research/2026-11-13/2026-12-14?json) gave 13,129, and [1 Nov](https://isc.sans.edu/api/threatcategory/research/2026-11-01/2026-12-14?json) gave 19,027 (17,975 unique). A fresh install lacks the old copy that protects existing installations against a sudden fall. Historical labels may be obsolete.
+
+IPsum 155,037 rows. At scores 3+, 5+, 7+, the wider reference matched 4,276/17,601, 1,075/3,595 and 155/433 respectively, versus just 19, 12 and 6 with the configured window. Keep observe only. Other feeds parsed as before: DROP v4 1,756, v6 90 (last modified 4 Dec), Feodo 1 (still 30 Jun), ET 1,801 (up from 577, check churn refusals), blocklist.de 25,947, Tor 1,353, fullbogons 2,991/159,205. CSIRT Italia MISP unique IPs per framework: ARTEX 3,455, DeepSeek 2,566, CyberStrike 2,094, PentAGI 563, Redamon 33, CAIRN 19, HexStrike 1. Counts alone do not establish current activity.
+
+Source checks (partial, no rating changes): [CISA KEV](https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json) 2026.12.11, 1,826 entries, still lacks [VulnCheck's Node-RED call](https://www.vulncheck.com/blog/exploitation-targeting-node-red) and GreyNoise's Java4Shell subject. Absence does not settle exploitation. [Bitdefender, 10 Dec](https://www.bitdefender.com/en-us/blog/businessinsights/nemesiis-ai-agents-join-edge-exploitation-playbook-in-four-hours) reported ARTEX-style deployment 4 h 25 min after first observed IIS exploitation on 9 Dec. This supports Team Cymru's earlier forecast of automated edge targeting. Candidate for timing evidence, not a lead over KEV (CVE-2026-142748 added 9 Dec); framework markers alone do not prove autonomy.
+
+For NemesIIS, [GreyNoise](https://www.greynoise.io/blog/threatwatch-nemesiis-cve-2026-142748-tracker) published its tracker on 9 Dec, the same day as KEV. [Unit 42](https://unit42.paloaltonetworks.com/nemesiis-cve-2026-142748/) and [Wiz](https://www.wiz.io/blog/blocking-active-nemesiis-exploitation-with-the-wiz-sensor) published these reports on 11 Dec. These are publication dates, not first sightings. No December items in the watchTowr or XLab RSS snapshots. Beaumont, Censys, VulnCheck and ReliaQuest RSS requests failed.
 
 ## 0. Recommended v0.1 default feed set
 

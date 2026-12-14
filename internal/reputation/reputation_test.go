@@ -2,6 +2,7 @@ package reputation
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -168,6 +169,42 @@ func TestFeedURLDateWindow(t *testing.T) {
 // A list that quietly shrinks, is refused by the change guard, or stops
 // changing must say so in the feed's status, even while the last good
 // copy stays in use.
+func TestGradualFeedShrinkage(t *testing.T) {
+	dir := t.TempDir()
+	f := config.Feed{Name: "bl", URL: writeFeed(t, dir, "feed.txt", ips(200, 0)), Action: "observe"}
+	clock := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	start := func() *Manager {
+		m := NewManager([]config.Feed{f}, dir, 8, 16, func() []netip.Prefix { return nil })
+		m.now = func() time.Time { return clock }
+		m.LoadCache()
+		return m
+	}
+	m := start()
+	refresh := func(n int, warn bool) {
+		t.Helper()
+		writeFeed(t, dir, "feed.txt", ips(n, 0))
+		if err := m.Refresh(context.Background(), f); err != nil {
+			t.Fatal(err)
+		}
+		b, _ := json.Marshal(m.States())
+		if strings.Contains(string(b), `"shrink_warning"`) != warn {
+			t.Fatalf("unexpected feed health: %s", b)
+		}
+	}
+	for range 3 {
+		refresh(200, false)
+		clock = clock.Add(24 * time.Hour)
+	}
+	for range 6 {
+		refresh(120, false) // repeated refreshes must not outweigh earlier days
+	}
+	m = start()
+	refresh(100, false)
+	refresh(90, true)
+	clock = clock.Add(31 * 24 * time.Hour)
+	refresh(90, false)
+}
+
 func TestFeedShrinkageAndStalenessAreReported(t *testing.T) {
 	dir := t.TempDir()
 	url := writeFeed(t, dir, "feed.txt", ips(200, 0))

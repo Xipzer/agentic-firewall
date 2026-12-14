@@ -211,7 +211,45 @@ type FeedState struct {
 	Refused   string    `json:"refused,omitempty"`
 	RefusedAt time.Time `json:"refused_at,omitzero"`
 	// Stale is set once the contents have not changed for stale_after.
-	Stale string `json:"stale,omitempty"`
+	Stale         string `json:"stale,omitempty"`
+	ShrinkWarning string `json:"shrink_warning,omitempty"`
+	sizes         dailySizes
+}
+
+// Keep the last accepted count per UTC day, including today at index zero.
+type dailySizes struct {
+	Day    int64
+	Counts [31]int
+}
+
+func (h *dailySizes) record(now time.Time, n int) {
+	day := now.Unix() / 86400
+	delta := day - h.Day
+	if delta < 0 || delta >= int64(len(h.Counts)) {
+		clear(h.Counts[:])
+	} else if delta > 0 {
+		copy(h.Counts[delta:], h.Counts[:])
+		clear(h.Counts[:delta])
+	}
+	h.Day, h.Counts[0] = day, n
+}
+
+func (h dailySizes) warning() string {
+	var counts []int
+	for _, n := range h.Counts[1:] {
+		if n > 0 {
+			counts = append(counts, n)
+		}
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	sort.Ints(counts)
+	median := (float64(counts[(len(counts)-1)/2]) + float64(counts[len(counts)/2])) / 2
+	if float64(h.Counts[0])*2 < median {
+		return fmt.Sprintf("%d entries, below half the 30-day median of %g", h.Counts[0], median)
+	}
+	return ""
 }
 
 // DefaultStaleAfter is how long a feed may go unchanged before it is flagged.
@@ -288,9 +326,16 @@ func (m *Manager) LoadCache() {
 				changed = t
 			}
 		}
+		var sizes dailySizes
+		if _, rest, ok := bytes.Cut(b[:min(len(b), 4096)], []byte("\n# sizes ")); ok {
+			line, _, _ := bytes.Cut(rest, []byte("\n"))
+			if json.Unmarshal(line, &sizes) != nil {
+				sizes = dailySizes{}
+			}
+		}
 		m.mu.Lock()
 		m.current[f.Name] = ps
-		m.state[f.Name] = &FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: st.ModTime(), Changed: changed}
+		m.state[f.Name] = &FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: st.ModTime(), Changed: changed, sizes: sizes, ShrinkWarning: sizes.warning()}
 		m.mu.Unlock()
 	}
 	m.rebuild()
@@ -358,6 +403,7 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 	ps, rej := Sanitize(raw, m.protected(), m.min4, m.min6)
 	m.mu.Lock()
 	prev := m.current[f.Name]
+	sizes := st.sizes
 	m.mu.Unlock()
 	if len(ps) == 0 {
 		return fail(fmt.Errorf("no usable entries (%d unparsed)", bad))
@@ -386,9 +432,12 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 	if changed.IsZero() || len(prev) == 0 || changeRatio(prev, ps) > 0 {
 		changed = now
 	}
+	sizes.record(now, len(ps))
 	if err := os.MkdirAll(m.dir, 0o750); err == nil {
 		var b strings.Builder
 		fmt.Fprintf(&b, "# %s fetched %s from %s\n# changed %s\n", f.Name, now.UTC().Format(time.RFC3339), f.URL, changed.UTC().Format(time.RFC3339))
+		history, _ := json.Marshal(sizes)
+		fmt.Fprintf(&b, "# sizes %s\n", history)
 		for _, p := range ps {
 			b.WriteString(p.String() + "\n")
 		}
@@ -399,7 +448,7 @@ func (m *Manager) Refresh(ctx context.Context, f config.Feed) error {
 	}
 	m.mu.Lock()
 	m.current[f.Name] = ps
-	*st = FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: now, Rejects: rej, Unparsed: bad, Changed: changed}
+	*st = FeedState{Name: f.Name, Action: f.Action, Entries: len(ps), Updated: now, Rejects: rej, Unparsed: bad, Changed: changed, sizes: sizes, ShrinkWarning: sizes.warning()}
 	m.mu.Unlock()
 	m.rebuild()
 	return nil
